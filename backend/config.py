@@ -108,6 +108,7 @@ def _default_config() -> dict[str, Any]:
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "temperature": 0.3,
         "max_tokens": 2048,
+        "max_steps": 8,
         "providers": {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
         "tts": dict(DEFAULT_TTS_CONFIG),
     }
@@ -138,6 +139,7 @@ def load_config() -> dict[str, Any]:
             "system_prompt",
             "temperature",
             "max_tokens",
+            "max_steps",
         ):
             if k in loaded:
                 merged[k] = loaded[k]
@@ -245,6 +247,24 @@ class HistoryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
                 CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT,
+                    objective TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    plan TEXT NOT NULL DEFAULT '[]',
+                    completed_steps TEXT NOT NULL DEFAULT '[]',
+                    pending_steps TEXT NOT NULL DEFAULT '[]',
+                    errors TEXT NOT NULL DEFAULT '[]',
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    required_approvals TEXT NOT NULL DEFAULT '[]',
+                    final_result TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 """
             )
 
@@ -338,3 +358,210 @@ class HistoryDB:
                 item["meta"] = {}
             result.append(item)
         return result
+
+    # --- Persistent Tasks ---
+    VALID_TASK_STATUSES = {
+        "pending",
+        "in_progress",
+        "waiting_approval",
+        "completed",
+        "partial",
+        "failed",
+        "blocked",
+        "cancelled",
+    }
+
+    @staticmethod
+    def _clean_str_list(val: Any) -> list[str]:
+        if val is None:
+            return []
+        if isinstance(val, str):
+            s = val.strip()
+            return [s] if s else []
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if str(x).strip()]
+        return [str(val).strip()]
+
+    @staticmethod
+    def _decode_task(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        for field in ("plan", "completed_steps", "pending_steps", "errors", "required_approvals"):
+            try:
+                parsed = json.loads(item.get(field) or "[]")
+                item[field] = parsed if isinstance(parsed, list) else []
+            except (json.JSONDecodeError, TypeError):
+                item[field] = []
+        item["retries"] = int(item.get("retries") or 0)
+        item["final_result"] = str(item.get("final_result") or "")
+        return item
+
+    def create_task(
+        self,
+        objective: str,
+        *,
+        status: str = "pending",
+        plan: list[str] | None = None,
+        completed_steps: list[str] | None = None,
+        pending_steps: list[str] | None = None,
+        errors: list[str] | None = None,
+        retries: int = 0,
+        required_approvals: list[str] | None = None,
+        final_result: str = "",
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        obj = str(objective or "").strip()[:500]
+        if not obj:
+            raise ValueError("Task objective is required.")
+        st = status if status in self.VALID_TASK_STATUSES else "pending"
+        tid = f"task-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        clean_plan = self._clean_str_list(plan)
+        clean_completed = self._clean_str_list(completed_steps)
+        # Default pending_steps to plan minus completed_steps when plan is given
+        if pending_steps is None and clean_plan:
+            done_set = {s.lower() for s in clean_completed}
+            clean_pending = [s for s in clean_plan if s.lower() not in done_set]
+        else:
+            clean_pending = self._clean_str_list(pending_steps)
+        clean_errors = self._clean_str_list(errors)
+        clean_approvals = self._clean_str_list(required_approvals)
+        conv_ref = conversation_id if conversation_id and self.get_conversation(conversation_id) else None
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, conversation_id, objective, status, plan, completed_steps,
+                    pending_steps, errors, retries, required_approvals, final_result,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    conv_ref,
+                    obj,
+                    st,
+                    json.dumps(clean_plan),
+                    json.dumps(clean_completed),
+                    json.dumps(clean_pending),
+                    json.dumps(clean_errors),
+                    max(0, int(retries or 0)),
+                    json.dumps(clean_approvals),
+                    str(final_result or "")[:4000],
+                    now,
+                    now,
+                ),
+            )
+        return self.get_task(tid)  # type: ignore[return-value]
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return self._decode_task(row) if row else None
+
+    def list_tasks(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit or 100)))
+        with self._connect() as conn:
+            if status and status in self.VALID_TASK_STATUSES:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    (status, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    ORDER BY
+                        CASE status
+                            WHEN 'waiting_approval' THEN 0
+                            WHEN 'in_progress' THEN 1
+                            WHEN 'blocked' THEN 2
+                            WHEN 'pending' THEN 3
+                            WHEN 'partial' THEN 4
+                            WHEN 'failed' THEN 5
+                            WHEN 'completed' THEN 6
+                            WHEN 'cancelled' THEN 7
+                            ELSE 8
+                        END,
+                        updated_at DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [self._decode_task(r) for r in rows]
+
+    def update_task(self, task_id: str, **updates: Any) -> dict[str, Any] | None:
+        current = self.get_task(task_id)
+        if not current:
+            return None
+
+        objective = str(updates["objective"]).strip()[:500] if "objective" in updates and updates["objective"] is not None else current["objective"]
+        if not objective:
+            objective = current["objective"]
+        status = current["status"]
+        if "status" in updates and updates["status"] in self.VALID_TASK_STATUSES:
+            status = updates["status"]
+
+        plan = self._clean_str_list(updates["plan"]) if "plan" in updates and updates["plan"] is not None else list(current["plan"])
+        completed = self._clean_str_list(updates["completed_steps"]) if "completed_steps" in updates and updates["completed_steps"] is not None else list(current["completed_steps"])
+        pending = self._clean_str_list(updates["pending_steps"]) if "pending_steps" in updates and updates["pending_steps"] is not None else list(current["pending_steps"])
+        errors = self._clean_str_list(updates["errors"]) if "errors" in updates and updates["errors"] is not None else list(current["errors"])
+        approvals = self._clean_str_list(updates["required_approvals"]) if "required_approvals" in updates and updates["required_approvals"] is not None else list(current["required_approvals"])
+        retries = max(0, int(updates["retries"])) if "retries" in updates and updates["retries"] is not None else int(current["retries"])
+        final_result = str(updates["final_result"])[:4000] if "final_result" in updates and updates["final_result"] is not None else current["final_result"]
+
+        if updates.get("step"):
+            step_txt = str(updates["step"]).strip()
+            if step_txt:
+                if step_txt not in completed:
+                    completed.append(step_txt)
+                pending = [p for p in pending if p.lower() != step_txt.lower()]
+
+        if updates.get("error"):
+            err_txt = str(updates["error"]).strip()
+            if err_txt:
+                errors.append(err_txt[:1000])
+
+        if updates.get("increment_retry"):
+            retries += 1
+
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET objective = ?, status = ?, plan = ?, completed_steps = ?,
+                    pending_steps = ?, errors = ?, retries = ?, required_approvals = ?,
+                    final_result = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    objective,
+                    status,
+                    json.dumps(plan),
+                    json.dumps(completed),
+                    json.dumps(pending),
+                    json.dumps(errors),
+                    retries,
+                    json.dumps(approvals),
+                    final_result,
+                    now,
+                    task_id,
+                ),
+            )
+        return self.get_task(task_id)
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return bool(cur.rowcount)
+
+    def clear_tasks(self, include_active: bool = False) -> int:
+        with self._lock, self._connect() as conn:
+            if include_active:
+                cur = conn.execute("DELETE FROM tasks")
+            else:
+                cur = conn.execute(
+                    "DELETE FROM tasks WHERE status IN ('completed', 'cancelled', 'failed')"
+                )
+            return int(cur.rowcount or 0)
+

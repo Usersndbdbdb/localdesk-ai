@@ -478,6 +478,274 @@ class LocalDeskTests(unittest.TestCase):
         finally:
             mock_tts.shutdown()
 
+    def test_persistent_tasks_db_survival_and_tools(self):
+        conv = self.db.create_conversation("Tasked Chat")
+        cid = conv["id"]
+
+        task = self.db.create_task(
+            objective="Build backup script",
+            plan=["Inspect folder", "Write script", "Test run"],
+            required_approvals=["Run backup against /home"],
+            conversation_id=cid,
+        )
+        tid = task["id"]
+        self.assertEqual(task["status"], "pending")
+        self.assertEqual(task["pending_steps"], ["Inspect folder", "Write script", "Test run"])
+        self.assertEqual(task["completed_steps"], [])
+
+        # Completing a step removes it from pending_steps case-insensitively
+        updated = self.db.update_task(
+            tid,
+            status="in_progress",
+            step="inspect folder",
+            error="permission denied once",
+            increment_retry=True,
+        )
+        self.assertEqual(updated["status"], "in_progress")
+        self.assertEqual(updated["completed_steps"], ["inspect folder"])
+        self.assertEqual(updated["pending_steps"], ["Write script", "Test run"])
+        self.assertEqual(updated["errors"], ["permission denied once"])
+        self.assertEqual(updated["retries"], 1)
+
+        # Tasks must survive deletion of their originating conversation (ON DELETE SET NULL)
+        self.db.delete_conversation(cid)
+        survived = self.db.get_task(tid)
+        self.assertIsNotNone(survived)
+        self.assertIsNone(survived["conversation_id"])
+
+        # Task tools via execute_tool
+        ws = tempfile.mkdtemp(prefix="localdesk_task_ws_")
+        create_out = execute_tool(
+            "manage_task",
+            {"action": "create", "objective": "Clean cache", "plan": ["Check size", "Prune"]},
+            ws,
+            db=self.db,
+        )
+        self.assertIn("Task created:", create_out)
+        self.assertIn("Clean cache", create_out)
+
+        listed_out = execute_tool("list_tasks", {"status": "in_progress"}, ws, db=self.db)
+        self.assertIn("Build backup script", listed_out)
+        self.assertNotIn("Clean cache", listed_out)
+
+        # Find created task ID via list_tasks and exercise step/error/retry/update/delete
+        all_tasks = self.db.list_tasks()
+        clean_task = next(t for t in all_tasks if t["objective"] == "Clean cache")
+        ctid = clean_task["id"]
+
+        step_out = execute_tool(
+            "manage_task",
+            {"action": "add_completed_step", "task_id": ctid, "step": "Check size", "status": "completed", "final_result": "Done"},
+            ws,
+            db=self.db,
+        )
+        self.assertIn("Completed: Check size", step_out)
+        self.assertIn("Final result: Done", step_out)
+
+        err_out = execute_tool("manage_task", {"action": "add_error", "task_id": tid, "error": "disk full"}, ws, db=self.db)
+        self.assertIn("disk full", err_out)
+        retry_out = execute_tool("manage_task", {"action": "increment_retry", "task_id": tid}, ws, db=self.db)
+        self.assertIn("Retries: 2", retry_out)
+
+        # clear_tasks(include_active=False) removes completed/failed/cancelled but keeps active
+        cleared = self.db.clear_tasks(include_active=False)
+        self.assertGreaterEqual(cleared, 1)
+        self.assertIsNone(self.db.get_task(ctid))
+        self.assertIsNotNone(self.db.get_task(tid))
+
+        del_out = execute_tool("manage_task", {"action": "delete", "task_id": tid}, ws, db=self.db)
+        self.assertIn(f"Deleted task {tid}", del_out)
+        self.assertIsNone(self.db.get_task(tid))
+
+    def test_tasks_http_api_and_max_steps_config(self):
+        # Clear any leftover tasks cleanly
+        with self._req("/api/tasks?all=1", method="DELETE") as resp:
+            self.assertEqual(resp.status, 200)
+
+        # Create task via POST /api/tasks
+        with self._req(
+            "/api/tasks",
+            method="POST",
+            data={"objective": "Update drivers", "plan": ["Check version", "Install"], "status": "waiting_approval"},
+        ) as resp:
+            self.assertEqual(resp.status, 201)
+            created = json.loads(resp.read().decode("utf-8"))
+        tid = created["id"]
+        self.assertEqual(created["status"], "waiting_approval")
+
+        # Filter via GET /api/tasks?status=waiting_approval
+        with self._req("/api/tasks?status=waiting_approval") as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(len(data["tasks"]), 1)
+        self.assertEqual(data["tasks"][0]["id"], tid)
+
+        # Update via POST /api/tasks/{id}
+        with self._req(
+            f"/api/tasks/{tid}",
+            method="POST",
+            data={"status": "completed", "step": "Check version", "final_result": "Up to date"},
+        ) as resp:
+            updated = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(updated["status"], "completed")
+        self.assertEqual(updated["completed_steps"], ["Check version"])
+
+        # Clear done removes completed task
+        with self._req("/api/tasks", method="DELETE") as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(res["cleared"], 1)
+
+        # Delete non-existent task returns 404
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req(f"/api/tasks/{tid}", method="DELETE")
+        self.assertEqual(ctx.exception.code, 404)
+
+        # max_steps clamping and persistence
+        with self._req("/api/config", method="POST", data={"max_steps": 0}) as resp:
+            self.assertEqual(json.loads(resp.read().decode("utf-8"))["max_steps"], 1)
+        with self._req("/api/config", method="POST", data={"max_steps": 99}) as resp:
+            self.assertEqual(json.loads(resp.read().decode("utf-8"))["max_steps"], 50)
+        with self._req("/api/config", method="POST", data={"max_steps": 12}) as resp:
+            self.assertEqual(json.loads(resp.read().decode("utf-8"))["max_steps"], 12)
+        self.assertEqual(load_config()["max_steps"], 12)
+
+    def test_agent_tasks_updated_event_delete_approval_and_max_steps(self):
+        class MockTaskAgentHandler(BaseHTTPRequestHandler):
+            mode = "create_and_finish"
+            call_count = 0
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                MockTaskAgentHandler.call_count += 1
+
+                if MockTaskAgentHandler.mode == "create_and_finish":
+                    if MockTaskAgentHandler.call_count == 1:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_task_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_task",
+                                        "arguments": json.dumps({"action": "create", "objective": "SSE task", "plan": ["Step A"]}),
+                                    },
+                                }
+                            ],
+                        }
+                    else:
+                        msg = {"role": "assistant", "content": "Task created and tracked."}
+                elif MockTaskAgentHandler.mode == "delete_requires_approval":
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_del_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "manage_task",
+                                    "arguments": json.dumps({"action": "delete", "task_id": "nonexistent"}),
+                                },
+                            }
+                        ],
+                    }
+                else:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"tc_loop_{MockTaskAgentHandler.call_count}",
+                                "type": "function",
+                                "function": {"name": "list_tasks", "arguments": "{}"},
+                            }
+                        ],
+                    }
+
+                body = json.dumps({"choices": [{"message": msg}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockTaskAgentHandler)
+        mport = mock_srv.server_address[1]
+        threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+        try:
+            with self._req(
+                "/api/config",
+                method="POST",
+                data={
+                    "active_provider": "custom",
+                    "execution_mode": "ask",
+                    "max_steps": 2,
+                    "providers": {
+                        "custom": {
+                            "base_url": f"http://127.0.0.1:{mport}/v1",
+                            "model": "mock-task",
+                            "api_key": "k",
+                            "offline": True,
+                        }
+                    },
+                },
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # 1. manage_task create emits tasks_updated without requiring approval in ask mode
+            MockTaskAgentHandler.mode = "create_and_finish"
+            MockTaskAgentHandler.call_count = 0
+            with self._req("/api/chat", method="POST", data={"message": "Track SSE task", "enable_tools": True}) as resp:
+                sse = resp.read().decode("utf-8")
+            self.assertIn("event: tasks_updated", sse)
+            self.assertIn("Task created and tracked.", sse)
+            self.assertTrue(any(t["objective"] == "SSE task" for t in self.db.list_tasks()))
+
+            # 2. max_steps=1 stops after 1 tool step with configured limit message
+            with self._req("/api/config", method="POST", data={"max_steps": 1}) as resp:
+                self.assertEqual(resp.status, 200)
+            MockTaskAgentHandler.mode = "loop_forever"
+            MockTaskAgentHandler.call_count = 0
+            with self._req("/api/chat", method="POST", data={"message": "Keep checking tasks", "enable_tools": True}) as resp:
+                sse_limit = resp.read().decode("utf-8")
+            self.assertEqual(MockTaskAgentHandler.call_count, 1)
+            self.assertIn("Reached the maximum of 1 tool steps", sse_limit)
+
+            # 3. manage_task delete triggers approval_required in ask mode (denied to finish cleanly)
+            MockTaskAgentHandler.mode = "delete_requires_approval"
+            MockTaskAgentHandler.call_count = 0
+            from backend.agent import resolve_approval, run_agent_turn
+
+            conv = self.db.create_conversation("Approval Check")
+            events: list[tuple[str, dict]] = []
+
+            def on_event(ev_type: str, payload: dict):
+                events.append((ev_type, payload))
+                if ev_type == "approval_required":
+                    resolve_approval(payload["approval_id"], False)
+
+            run_agent_turn(
+                db=self.db,
+                cfg=load_config(),
+                conversation_id=conv["id"],
+                user_message="Delete nonexistent task",
+                emit=on_event,
+                enable_tools=True,
+            )
+            ev_names = [e[0] for e in events]
+            self.assertIn("approval_required", ev_names)
+            self.assertNotIn("tasks_updated", ev_names)
+        finally:
+            mock_srv.shutdown()
+            with self._req("/api/config", method="POST", data={"max_steps": 8}) as resp:
+                self.assertEqual(resp.status, 200)
+            self.db.clear_tasks(include_active=True)
+
 
 if __name__ == "__main__":
     unittest.main()

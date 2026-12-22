@@ -12,7 +12,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
@@ -186,6 +186,12 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"conversations": self.db.list_conversations()})
             return
 
+        if path == "/api/tasks":
+            qs = parse_qs(parsed.query)
+            st = (qs.get("status") or [None])[0]
+            self._send_json(200, {"tasks": self.db.list_tasks(status=st)})
+            return
+
         parts = [p for p in path.split("/") if p]
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "conversations" and parts[3] == "messages":
             cid = parts[2]
@@ -218,6 +224,11 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             if "max_tokens" in body:
                 try:
                     cfg["max_tokens"] = max(64, min(32768, int(body["max_tokens"])))
+                except (TypeError, ValueError):
+                    pass
+            if "max_steps" in body:
+                try:
+                    cfg["max_steps"] = max(1, min(50, int(body["max_steps"])))
                 except (TypeError, ValueError):
                     pass
 
@@ -322,6 +333,35 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(201, conv)
             return
 
+        if path == "/api/tasks":
+            try:
+                task = self.db.create_task(
+                    objective=str(body.get("objective") or ""),
+                    status=str(body.get("status") or "pending"),
+                    plan=body.get("plan"),
+                    completed_steps=body.get("completed_steps"),
+                    pending_steps=body.get("pending_steps"),
+                    errors=body.get("errors"),
+                    retries=int(body.get("retries") or 0),
+                    required_approvals=body.get("required_approvals"),
+                    final_result=str(body.get("final_result") or ""),
+                    conversation_id=body.get("conversation_id"),
+                )
+                self._send_json(201, task)
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "tasks":
+            tid = parts[2]
+            task = self.db.update_task(tid, **body)
+            if not task:
+                self._send_json(404, {"error": "Task not found"})
+                return
+            self._send_json(200, task)
+            return
+
         if path == "/api/approve":
             approval_id = str(body.get("approval_id") or "")
             approved = bool(body.get("approved", False))
@@ -344,6 +384,19 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         if parts == ["api", "conversations"]:
             count = self.db.clear_all_conversations()
             self._send_json(200, {"cleared": count})
+            return
+
+        if parts == ["api", "tasks"]:
+            qs = parse_qs(parsed.query)
+            include_active = (qs.get("all") or ["0"])[0] == "1"
+            count = self.db.clear_tasks(include_active=include_active)
+            self._send_json(200, {"cleared": count})
+            return
+
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "tasks":
+            tid = parts[2]
+            ok = self.db.delete_task(tid)
+            self._send_json(200 if ok else 404, {"deleted": tid, "ok": ok})
             return
 
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "conversations" and parts[3] == "messages":

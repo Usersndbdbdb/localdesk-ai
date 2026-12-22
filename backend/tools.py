@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-READ_ONLY_TOOLS = {"system_info", "list_dir", "read_file", "search_files"}
+READ_ONLY_TOOLS = {"system_info", "list_dir", "read_file", "search_files", "list_tasks", "manage_task"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -100,6 +100,105 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tasks",
+            "description": "List persistent tasks saved in SQLite (survives restarts), including status, plan, completed/pending steps, errors, retries, and required approvals.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter.",
+                        "enum": [
+                            "pending",
+                            "in_progress",
+                            "waiting_approval",
+                            "completed",
+                            "partial",
+                            "failed",
+                            "blocked",
+                            "cancelled",
+                        ],
+                    },
+                    "limit": {"type": "integer", "description": "Max tasks to return (default 25)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_task",
+            "description": "Create, update, inspect, track errors/retries/approvals, or delete persistent tasks in SQLite.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "Action to perform on a task.",
+                        "enum": [
+                            "create",
+                            "get",
+                            "update",
+                            "add_completed_step",
+                            "add_error",
+                            "increment_retry",
+                            "delete",
+                        ],
+                    },
+                    "task_id": {"type": "string", "description": "Task ID (required except for create)."},
+                    "objective": {"type": "string", "description": "Clear goal/objective of the task."},
+                    "status": {
+                        "type": "string",
+                        "description": "Task status.",
+                        "enum": [
+                            "pending",
+                            "in_progress",
+                            "waiting_approval",
+                            "completed",
+                            "partial",
+                            "failed",
+                            "blocked",
+                            "cancelled",
+                        ],
+                    },
+                    "plan": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Ordered list of planned steps.",
+                    },
+                    "completed_steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Completed step descriptions.",
+                    },
+                    "pending_steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Remaining step descriptions.",
+                    },
+                    "errors": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Full list of error messages.",
+                    },
+                    "retries": {"type": "integer", "description": "Retry count."},
+                    "required_approvals": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Actions awaiting user approval.",
+                    },
+                    "final_result": {"type": "string", "description": "Verified final outcome summary."},
+                    "step": {"type": "string", "description": "Single completed step (for add_completed_step)."},
+                    "error": {"type": "string", "description": "Single error string (for add_error)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -166,9 +265,127 @@ def _shell_command_argv(cmd: str) -> list[str]:
     return ["bash", "-lc", cmd]
 
 
-def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
+def _format_task(t: dict[str, Any]) -> str:
+    lines = [
+        f"ID: {t['id']} | Status: {t['status']} | Retries: {t['retries']}",
+        f"Objective: {t['objective']}",
+    ]
+    if t.get("plan"):
+        lines.append("Plan: " + " | ".join(t["plan"]))
+    if t.get("completed_steps"):
+        lines.append("Completed: " + " | ".join(t["completed_steps"]))
+    if t.get("pending_steps"):
+        lines.append("Pending: " + " | ".join(t["pending_steps"]))
+    if t.get("required_approvals"):
+        lines.append("Required approvals: " + " | ".join(t["required_approvals"]))
+    if t.get("errors"):
+        lines.append("Errors: " + " | ".join(t["errors"]))
+    if t.get("final_result"):
+        lines.append(f"Final result: {t['final_result']}")
+    return "\n".join(lines)
+
+
+def execute_tool(
+    name: str,
+    args: dict[str, Any],
+    workspace_dir: str,
+    db: Any = None,
+    conversation_id: str | None = None,
+) -> str:
     """Execute a tool and return a concise string result."""
     try:
+        if name == "list_tasks":
+            if db is None:
+                return "Error: Task database is unavailable."
+            status_filter = str(args.get("status") or "").strip() or None
+            limit = int(args.get("limit") or 25)
+            tasks = db.list_tasks(status=status_filter, limit=limit)
+            if not tasks:
+                return "No tasks found."
+            return "\n---\n".join(_format_task(t) for t in tasks)
+
+        if name == "manage_task":
+            if db is None:
+                return "Error: Task database is unavailable."
+            action = str(args.get("action") or "").strip()
+            task_id = str(args.get("task_id") or "").strip()
+            if action == "create":
+                objective = str(args.get("objective") or "").strip()
+                if not objective:
+                    return "Error: objective is required for action='create'."
+                task = db.create_task(
+                    objective=objective,
+                    status=str(args.get("status") or "pending"),
+                    plan=args.get("plan"),
+                    completed_steps=args.get("completed_steps"),
+                    pending_steps=args.get("pending_steps"),
+                    errors=args.get("errors"),
+                    retries=int(args.get("retries") or 0),
+                    required_approvals=args.get("required_approvals"),
+                    final_result=str(args.get("final_result") or ""),
+                    conversation_id=conversation_id,
+                )
+                return "Task created:\n" + _format_task(task)
+            if not task_id:
+                return f"Error: task_id is required for action='{action}'."
+            if action == "get":
+                task = db.get_task(task_id)
+                return _format_task(task) if task else f"Error: Task not found: {task_id}"
+            if action == "delete":
+                ok = db.delete_task(task_id)
+                return f"Deleted task {task_id}." if ok else f"Error: Task not found: {task_id}"
+            if action == "add_completed_step":
+                step_txt = str(args.get("step") or "").strip()
+                if not step_txt:
+                    return "Error: step is required for action='add_completed_step'."
+                task = db.update_task(
+                    task_id,
+                    step=step_txt,
+                    status=args.get("status"),
+                    final_result=args.get("final_result"),
+                )
+                return ("Task updated:\n" + _format_task(task)) if task else f"Error: Task not found: {task_id}"
+            if action == "add_error":
+                err_txt = str(args.get("error") or "").strip()
+                if not err_txt:
+                    return "Error: error is required for action='add_error'."
+                task = db.update_task(
+                    task_id,
+                    error=err_txt,
+                    status=args.get("status"),
+                )
+                return ("Task updated:\n" + _format_task(task)) if task else f"Error: Task not found: {task_id}"
+            if action == "increment_retry":
+                task = db.update_task(
+                    task_id,
+                    increment_retry=True,
+                    status=args.get("status"),
+                    error=args.get("error"),
+                )
+                return ("Task updated:\n" + _format_task(task)) if task else f"Error: Task not found: {task_id}"
+            if action == "update":
+                updates: dict[str, Any] = {}
+                for field in (
+                    "objective",
+                    "status",
+                    "plan",
+                    "completed_steps",
+                    "pending_steps",
+                    "errors",
+                    "retries",
+                    "required_approvals",
+                    "final_result",
+                ):
+                    if field in args and args[field] is not None:
+                        updates[field] = args[field]
+                if args.get("step"):
+                    updates["step"] = args["step"]
+                if args.get("error"):
+                    updates["error"] = args["error"]
+                task = db.update_task(task_id, **updates)
+                return ("Task updated:\n" + _format_task(task)) if task else f"Error: Task not found: {task_id}"
+            return f"Error: Unknown manage_task action '{action}'."
+
         if name == "system_info":
             mem = _get_mem_info()
             disk_root = workspace_dir if os.path.exists(workspace_dir) else (Path.home().anchor or "/")

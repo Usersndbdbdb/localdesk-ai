@@ -70,11 +70,29 @@
             <input type="checkbox" id="auto-speak-toggle">
             <span>Voice</span>
           </label>
+          <button type="button" id="tasks-toggle-btn" class="btn btn-ghost btn-sm tasks-toggle-btn" aria-expanded="false" aria-controls="tasks-panel" title="Show persistent tasks">
+            Tasks <span id="tasks-count-badge" class="count-badge" hidden>0</span>
+          </button>
           <button type="button" id="clear-chat-btn" class="btn btn-ghost btn-sm" title="Clear messages in this chat">
             Clear Chat
           </button>
         </div>
       </header>
+
+      <aside class="tasks-panel" id="tasks-panel" hidden aria-label="Persistent Tasks">
+        <div class="tasks-panel-head">
+          <strong>Tasks</strong>
+          <div class="tasks-filters" role="group" aria-label="Filter tasks">
+            <button type="button" class="tasks-filter-btn active" data-filter="active">Active</button>
+            <button type="button" class="tasks-filter-btn" data-filter="all">All</button>
+            <button type="button" class="tasks-filter-btn" data-filter="done">Done</button>
+          </div>
+          <div class="spacer"></div>
+          <button type="button" id="clear-done-tasks-btn" class="btn btn-ghost btn-sm" title="Remove completed, failed, and cancelled tasks">Clear Done</button>
+          <button type="button" id="close-tasks-btn" class="btn btn-ghost btn-sm" aria-label="Close tasks panel">×</button>
+        </div>
+        <div class="tasks-list scroller" id="tasks-list"></div>
+      </aside>
 
       <section class="messages scroller" id="messages" aria-live="polite" aria-label="Chat messages">
         <div class="empty-state" id="empty-state">
@@ -253,7 +271,7 @@
       </div>
 
       <details class="advanced-box">
-        <summary>Advanced (Temperature, Max Tokens &amp; System Prompt)</summary>
+        <summary>Advanced (Temperature, Max Tokens, Max Steps &amp; System Prompt)</summary>
         <div class="form-grid advanced-grid">
           <label class="field">
             <span>Temperature (0.0 – 2.0)</span>
@@ -262,6 +280,10 @@
           <label class="field">
             <span>Max Output Tokens</span>
             <input type="number" id="setting-max-tokens" min="64" max="32768" step="64" value="2048">
+          </label>
+          <label class="field field-full">
+            <span>Max Tool Steps per Turn (1 – 50)</span>
+            <input type="number" id="setting-max-steps" min="1" max="50" step="1" value="8">
           </label>
           <label class="field field-full">
             <span>System Prompt</span>

@@ -29,6 +29,8 @@
     activeAudio: null,
     activeSpeakBtn: null,
     ttsStatus: null,
+    tasks: [],
+    tasksFilter: "active",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -48,6 +50,12 @@
     ramPill: $("ram-pill"),
     toolsToggle: $("tools-toggle"),
     autoSpeakToggle: $("auto-speak-toggle"),
+    tasksToggleBtn: $("tasks-toggle-btn"),
+    tasksCountBadge: $("tasks-count-badge"),
+    tasksPanel: $("tasks-panel"),
+    tasksList: $("tasks-list"),
+    closeTasksBtn: $("close-tasks-btn"),
+    clearDoneTasksBtn: $("clear-done-tasks-btn"),
     clearChatBtn: $("clear-chat-btn"),
     clearAllBtn: $("clear-all-btn"),
     chatForm: $("chat-form"),
@@ -99,6 +107,7 @@
     ttsHint: $("tts-hint"),
     settingTemp: $("setting-temperature"),
     settingMaxTokens: $("setting-max-tokens"),
+    settingMaxSteps: $("setting-max-steps"),
     settingSysPrompt: $("setting-system-prompt"),
     configPathHint: $("config-path-hint"),
     confirmDialog: $("confirm-dialog"),
@@ -846,6 +855,8 @@
           } else if (evType === "title_updated") {
             els.chatTitle.textContent = payload.title || "Chat";
             loadConversations();
+          } else if (evType === "tasks_updated") {
+            loadTasks();
           } else if (evType === "tool_start") {
             const tc = createToolCard(payload.name, payload.arguments, "Running...");
             toolCards.set(payload.tool_id, tc);
@@ -1247,6 +1258,146 @@
     }
   }
 
+  // Persistent Tasks panel helpers
+  const ACTIVE_TASK_STATUSES = new Set(["waiting_approval", "in_progress", "blocked", "pending", "partial"]);
+  const DONE_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+  function appendTaskListSection(container, label, items, isErr = false) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const sec = document.createElement("div");
+    sec.className = "task-detail-section";
+    const strong = document.createElement("strong");
+    strong.textContent = label;
+    const ul = document.createElement("ul");
+    ul.className = `task-detail-list${isErr ? " task-detail-err" : ""}`;
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.textContent = item;
+      ul.appendChild(li);
+    }
+    sec.append(strong, ul);
+    container.appendChild(sec);
+  }
+
+  function renderTasks() {
+    const activeCount = state.tasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.status)).length;
+    els.tasksCountBadge.textContent = String(activeCount);
+    els.tasksCountBadge.hidden = activeCount === 0;
+
+    let filtered = state.tasks;
+    if (state.tasksFilter === "active") {
+      filtered = state.tasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.status));
+    } else if (state.tasksFilter === "done") {
+      filtered = state.tasks.filter((t) => DONE_TASK_STATUSES.has(t.status));
+    }
+
+    const frag = document.createDocumentFragment();
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "tasks-empty";
+      empty.textContent =
+        state.tasksFilter === "active"
+          ? "No active tasks. Multi-step tasks tracked by the AI appear here and survive restarts."
+          : state.tasksFilter === "done"
+            ? "No finished tasks."
+            : "No persistent tasks saved yet.";
+      frag.appendChild(empty);
+      els.tasksList.replaceChildren(frag);
+      return;
+    }
+
+    for (const t of filtered) {
+      const details = document.createElement("details");
+      details.className = "task-item";
+
+      const summary = document.createElement("summary");
+      const badge = document.createElement("span");
+      badge.className = `task-status-pill ${t.status}`;
+      badge.textContent = t.status.replaceAll("_", " ");
+
+      const obj = document.createElement("span");
+      obj.className = "task-obj";
+      obj.textContent = t.objective;
+      obj.title = `${t.id}: ${t.objective}`;
+
+      const totalSteps = (t.completed_steps?.length || 0) + (t.pending_steps?.length || 0);
+      const metaParts = [t.id];
+      if (totalSteps > 0) metaParts.push(`${t.completed_steps.length}/${totalSteps} steps`);
+      if (t.retries > 0) metaParts.push(`${t.retries} retr${t.retries === 1 ? "y" : "ies"}`);
+      const meta = document.createElement("span");
+      meta.className = "task-meta";
+      meta.textContent = metaParts.join(" · ");
+
+      summary.append(badge, obj, meta);
+      details.appendChild(summary);
+
+      const body = document.createElement("div");
+      body.className = "task-detail-body";
+      appendTaskListSection(body, "Plan", t.plan);
+      appendTaskListSection(body, "Completed Steps", t.completed_steps);
+      appendTaskListSection(body, "Pending Steps", t.pending_steps);
+      appendTaskListSection(body, "Required Approvals", t.required_approvals);
+      appendTaskListSection(body, "Errors", t.errors, true);
+      if (t.final_result) {
+        const resSec = document.createElement("div");
+        resSec.className = "task-detail-section";
+        const strong = document.createElement("strong");
+        strong.textContent = "Final Result";
+        const p = document.createElement("div");
+        p.textContent = t.final_result;
+        resSec.append(strong, p);
+        body.appendChild(resSec);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "task-actions";
+      if (!DONE_TASK_STATUSES.has(t.status)) {
+        const doneBtn = document.createElement("button");
+        doneBtn.type = "button";
+        doneBtn.className = "btn btn-ghost btn-sm";
+        doneBtn.textContent = "Mark Done";
+        doneBtn.addEventListener("click", async () => {
+          await apiJson(`/api/tasks/${encodeURIComponent(t.id)}`, {
+            method: "POST",
+            body: JSON.stringify({ status: "completed" }),
+          });
+          loadTasks();
+        });
+        actions.appendChild(doneBtn);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-ghost btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        await apiJson(`/api/tasks/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+        loadTasks();
+      });
+      actions.appendChild(delBtn);
+      body.appendChild(actions);
+
+      details.appendChild(body);
+      frag.appendChild(details);
+    }
+    els.tasksList.replaceChildren(frag);
+  }
+
+  async function loadTasks() {
+    try {
+      const data = await apiJson("/api/tasks");
+      state.tasks = data.tasks || [];
+      renderTasks();
+    } catch {
+      // Keep UI calm if offline/restarting
+    }
+  }
+
+  function setTasksPanelOpen(open) {
+    els.tasksPanel.hidden = !open;
+    els.tasksToggleBtn.setAttribute("aria-expanded", String(open));
+    if (open) loadTasks();
+  }
+
   async function openSettings() {
     try {
       state.config = await apiJson("/api/config");
@@ -1266,6 +1417,7 @@
     els.workspaceDir.value = state.config.workspace_dir || "";
     els.settingTemp.value = state.config.temperature ?? 0.3;
     els.settingMaxTokens.value = state.config.max_tokens ?? 2048;
+    els.settingMaxSteps.value = state.config.max_steps ?? 8;
     els.settingSysPrompt.value = state.config.system_prompt || "";
     els.configPathHint.textContent = state.config.config_path
       ? `Settings & API keys saved locally in: ${state.config.config_path}`
@@ -1454,6 +1606,7 @@
       workspace_dir: els.workspaceDir.value.trim(),
       temperature: Number(els.settingTemp.value || 0.3),
       max_tokens: Number(els.settingMaxTokens.value || 2048),
+      max_steps: Number(els.settingMaxSteps.value || 8),
       system_prompt: els.settingSysPrompt.value,
       providers: {},
       tts: ttsPayload,
@@ -1476,6 +1629,25 @@
       els.testConnStatus.className = "test-status err";
     }
   });
+
+  els.tasksToggleBtn.addEventListener("click", () => {
+    setTasksPanelOpen(els.tasksPanel.hidden);
+  });
+  els.closeTasksBtn.addEventListener("click", () => setTasksPanelOpen(false));
+  els.clearDoneTasksBtn.addEventListener("click", async () => {
+    await apiJson("/api/tasks", { method: "DELETE" });
+    loadTasks();
+    showToast("Cleared finished tasks.");
+  });
+  for (const btn of document.querySelectorAll(".tasks-filter-btn")) {
+    btn.addEventListener("click", () => {
+      state.tasksFilter = btn.dataset.filter || "active";
+      for (const b of document.querySelectorAll(".tasks-filter-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+      renderTasks();
+    });
+  }
 
   els.newChatBtn.addEventListener("click", createNewChat);
   els.clearChatBtn.addEventListener("click", clearCurrentChat);
@@ -1544,5 +1716,5 @@
   }
 
   // Parallel initial load
-  Promise.all([loadConfig(), loadConversations(), loadHealth()]);
+  Promise.all([loadConfig(), loadConversations(), loadTasks(), loadHealth()]);
 })();

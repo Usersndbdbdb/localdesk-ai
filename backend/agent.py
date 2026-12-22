@@ -28,14 +28,21 @@ def resolve_approval(approval_id: str, approved: bool) -> bool:
         return True
 
 
+def _register_approval(approval_id: str) -> threading.Event:
+    ev = threading.Event()
+    with _APPROVAL_LOCK:
+        _PENDING_APPROVALS[approval_id] = {"event": ev, "approved": False}
+    return ev
+
+
 def _wait_for_approval(
     approval_id: str,
     timeout: float = 300.0,
     cancel_event: threading.Event | None = None,
+    ev: threading.Event | None = None,
 ) -> bool:
-    ev = threading.Event()
-    with _APPROVAL_LOCK:
-        _PENDING_APPROVALS[approval_id] = {"event": ev, "approved": False}
+    if ev is None:
+        ev = _register_approval(approval_id)
     try:
         elapsed = 0.0
         while elapsed < timeout:
@@ -103,8 +110,23 @@ def run_agent_turn(
     if enable_tools:
         system_prompt += (
             f"\n\nHost OS: {os_name}. Current workspace directory: {workspace_dir}. "
-            "Use tools when the user asks you to inspect files, check the system, or perform tasks."
+            "Use tools when the user asks you to inspect files, check the system, or perform tasks. "
+            "For multi-step or long-running tasks, use `manage_task` and `list_tasks` to persist status, plan, steps, errors, retries, and approvals in SQLite."
         )
+        try:
+            active_tasks = [
+                t
+                for t in db.list_tasks(limit=20)
+                if t.get("status") in ("waiting_approval", "in_progress", "blocked", "pending")
+            ][:5]
+            if active_tasks:
+                summary_lines = [
+                    f"- {t['id']} [{t['status']}]: {t['objective']} ({len(t['completed_steps'])} done, {len(t['pending_steps'])} pending)"
+                    for t in active_tasks
+                ]
+                system_prompt += "\nActive persisted tasks:\n" + "\n".join(summary_lines)
+        except Exception:
+            pass
 
     # Keep recent conversation history compact so small local LLMs stay fast on 12 GB RAM
     history = db.get_messages(conversation_id)[-24:]
@@ -114,7 +136,10 @@ def run_agent_turn(
             llm_messages.append({"role": h["role"], "content": h["content"]})
 
     tools = TOOL_SCHEMAS if enable_tools else None
-    max_steps = 8
+    try:
+        max_steps = max(1, min(50, int(cfg.get("max_steps", 8) or 8)))
+    except (TypeError, ValueError):
+        max_steps = 8
 
     for _step in range(max_steps):
         if cancel_event and cancel_event.is_set():
@@ -181,21 +206,27 @@ def run_agent_turn(
             targs = tc.get("arguments") or {}
             tid = tc.get("id") or str(uuid.uuid4())[:8]
 
-            needs_approval = execution_mode != "auto" and not is_read_only_tool(tname)
+            is_destructive_task_op = tname == "manage_task" and str(targs.get("action") or "").strip() == "delete"
+            needs_approval = execution_mode != "auto" and (not is_read_only_tool(tname) or is_destructive_task_op)
             approved = True
 
             if needs_approval:
                 approval_id = str(uuid.uuid4())
-                emit(
-                    "approval_required",
-                    {
-                        "approval_id": approval_id,
-                        "tool_id": tid,
-                        "name": tname,
-                        "arguments": targs,
-                    },
-                )
-                approved = _wait_for_approval(approval_id, cancel_event=cancel_event)
+                ev = _register_approval(approval_id)
+                try:
+                    emit(
+                        "approval_required",
+                        {
+                            "approval_id": approval_id,
+                            "tool_id": tid,
+                            "name": tname,
+                            "arguments": targs,
+                        },
+                    )
+                    approved = _wait_for_approval(approval_id, cancel_event=cancel_event, ev=ev)
+                finally:
+                    with _APPROVAL_LOCK:
+                        _PENDING_APPROVALS.pop(approval_id, None)
                 if cancel_event and cancel_event.is_set():
                     emit("done", {"cancelled": True})
                     return
@@ -203,8 +234,10 @@ def run_agent_turn(
                 emit("tool_start", {"tool_id": tid, "name": tname, "arguments": targs})
 
             if approved:
-                result = execute_tool(tname, targs, workspace_dir)
+                result = execute_tool(tname, targs, workspace_dir, db=db, conversation_id=conversation_id)
                 status = "completed"
+                if tname == "manage_task":
+                    emit("tasks_updated", {"task_id": targs.get("task_id", "")})
             else:
                 result = "User denied permission to run this action."
                 status = "denied"
@@ -235,7 +268,7 @@ def run_agent_turn(
                 tool_ctx["raw_tool_call_id"] = tc["raw_id"]
             llm_messages.append(tool_ctx)
 
-    final_msg = "Reached the maximum number of tool steps for this turn. Let me know if you want me to continue."
+    final_msg = f"Reached the maximum of {max_steps} tool steps for this turn. Let me know if you want me to continue (or raise Max Steps in Advanced settings)."
     db.add_message(conversation_id, "assistant", final_msg)
     emit("assistant_message", {"content": final_msg})
     emit("done", {})
