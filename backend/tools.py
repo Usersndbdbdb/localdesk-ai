@@ -1,7 +1,8 @@
-"""Local Linux desktop tools for LocalDesk AI."""
+"""Cross-platform desktop tools (Linux, Windows, macOS) for LocalDesk AI."""
 
 from __future__ import annotations
 
+import ctypes
 import os
 import platform
 import shutil
@@ -10,13 +11,14 @@ from pathlib import Path
 from typing import Any
 
 READ_ONLY_TOOLS = {"system_info", "list_dir", "read_file", "search_files"}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "system_info",
-            "description": "Get Linux system information: OS, CPU cores, RAM usage, disk space, and workspace path.",
+            "description": "Get system information: OS, CPU cores, RAM usage, disk space, and workspace path.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -87,11 +89,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "Run a shell command on the Linux desktop and return stdout, stderr, and exit code.",
+            "description": "Run a shell command (bash on Linux/macOS, PowerShell on Windows) and return stdout, stderr, and exit code.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Bash command to execute."},
+                    "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout": {"type": "integer", "description": "Timeout in seconds (default 30, max 120)."},
                 },
                 "required": ["command"],
@@ -113,6 +115,32 @@ def _resolve_path(raw_path: str | None, workspace_dir: str) -> Path:
 
 def _get_mem_info() -> dict[str, str]:
     info: dict[str, str] = {}
+    system = platform.system()
+
+    if system == "Windows":
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                info["MemTotal"] = f"{stat.ullTotalPhys / (1024**3):.2f} GB"
+                info["MemAvailable"] = f"{stat.ullAvailPhys / (1024**3):.2f} GB"
+        except Exception:
+            pass
+        return info
+
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for line in f:
@@ -129,12 +157,22 @@ def is_read_only_tool(name: str) -> bool:
     return name in READ_ONLY_TOOLS
 
 
+def _shell_command_argv(cmd: str) -> list[str]:
+    if platform.system() == "Windows":
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if pwsh:
+            return [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd]
+        return ["cmd", "/c", cmd]
+    return ["bash", "-lc", cmd]
+
+
 def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
     """Execute a tool and return a concise string result."""
     try:
         if name == "system_info":
             mem = _get_mem_info()
-            disk = shutil.disk_usage(workspace_dir if os.path.exists(workspace_dir) else "/")
+            disk_root = workspace_dir if os.path.exists(workspace_dir) else (Path.home().anchor or "/")
+            disk = shutil.disk_usage(disk_root)
             return (
                 f"OS: {platform.system()} {platform.release()} ({platform.machine()})\n"
                 f"Python: {platform.python_version()}\n"
@@ -153,7 +191,10 @@ def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
             entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
             lines = []
             for entry in entries[:200]:
-                suffix = "/" if entry.is_dir() else f" ({entry.stat().st_size} B)"
+                try:
+                    suffix = "/" if entry.is_dir() else f" ({entry.stat().st_size} B)"
+                except OSError:
+                    suffix = ""
                 lines.append(f"{entry.name}{suffix}")
             extra = f"\n... ({len(entries) - 200} more)" if len(entries) > 200 else ""
             return f"Contents of {target}:\n" + ("\n".join(lines) if lines else "(empty)") + extra
@@ -192,12 +233,15 @@ def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
                     [rg, "-n", "--max-count", "50", pattern, str(target)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 )
                 out = proc.stdout.strip()
                 return out[:8000] if out else "No matches found."
             matches: list[str] = []
-            for root, _, files in os.walk(target):
+            for root, dirs, files in os.walk(target):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
                 for fname in files:
                     fpath = Path(root) / fname
                     if pattern.lower() in fname.lower():
@@ -205,7 +249,9 @@ def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
                     try:
                         if fpath.stat().st_size > 512_000:
                             continue
-                        for idx, line in enumerate(fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                        for idx, line in enumerate(
+                            fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
+                        ):
                             if pattern in line:
                                 matches.append(f"{fpath}:{idx}: {line[:200]}")
                                 if len(matches) >= 50:
@@ -219,11 +265,14 @@ def execute_tool(name: str, args: dict[str, Any], workspace_dir: str) -> str:
             if not cmd:
                 return "Error: command is required"
             timeout = min(120, max(1, int(args.get("timeout") or 30)))
+            cwd = workspace_dir if os.path.isdir(workspace_dir) else str(Path.home())
             proc = subprocess.run(
-                ["bash", "-lc", cmd],
-                cwd=workspace_dir if os.path.isdir(workspace_dir) else str(Path.home()),
+                _shell_command_argv(cmd),
+                cwd=cwd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             out = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")

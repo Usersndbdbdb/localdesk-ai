@@ -4,56 +4,86 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Lightweight offline and API-key AI desktop assistant for Linux and Windows.">
   <title>LocalDesk AI — Offline &amp; API Assistant</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='6' fill='white'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" id="app-shell">
     <aside class="sidebar" id="sidebar" aria-label="Conversations">
       <div class="sidebar-header">
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span>LocalDesk AI</span>
         </div>
-        <button type="button" id="new-chat-btn" class="btn btn-primary btn-sm">+ New Chat</button>
+        <button type="button" id="new-chat-btn" class="btn btn-primary btn-sm" title="Start a new chat (Alt+N)">+ New</button>
       </div>
 
-      <div class="conv-list scroller" id="conv-list"></div>
+      <div class="sidebar-search">
+        <input
+          type="search"
+          id="chat-search"
+          placeholder="Search chats..."
+          aria-label="Search conversations"
+          autocomplete="off"
+        >
+      </div>
+
+      <div class="conv-list scroller" id="conv-list" role="list"></div>
 
       <div class="sidebar-footer">
-        <div class="ram-pill" id="ram-pill" title="Linux System Status">Checking PC...</div>
-        <button type="button" id="open-settings-btn" class="btn btn-ghost btn-full">
-          Settings &amp; API Keys
-        </button>
+        <div class="ram-pill" id="ram-pill" title="System RAM Status">Checking PC...</div>
+        <div class="sidebar-footer-row">
+          <button type="button" id="open-settings-btn" class="btn btn-ghost btn-sm btn-flex">
+            Settings &amp; API Keys
+          </button>
+          <button type="button" id="clear-all-btn" class="btn btn-danger-ghost btn-sm" title="Delete all conversations" aria-label="Clear all chats">
+            Clear All
+          </button>
+        </div>
       </div>
     </aside>
+
+    <div class="mobile-backdrop" id="mobile-backdrop" hidden></div>
 
     <main class="main-pane">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" id="toggle-sidebar-btn" class="btn btn-ghost btn-icon" aria-label="Toggle sidebar">
-            &#9776;
+          <button type="button" id="toggle-sidebar-btn" class="btn btn-ghost btn-icon" aria-label="Toggle sidebar" aria-expanded="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke-linecap="round"/>
+            </svg>
           </button>
           <h1 class="chat-title" id="chat-title">New Chat</h1>
         </div>
         <div class="topbar-right">
-          <span class="status-badge" id="provider-badge">Loading...</span>
-          <label class="toggle-chip" title="Allow AI to run tools on your Linux PC">
+          <button type="button" id="provider-badge" class="status-badge" title="Click to change provider or API key">
+            Loading...
+          </button>
+          <label class="toggle-chip" title="Allow AI to inspect files and run commands on your PC">
             <input type="checkbox" id="tools-toggle" checked>
-            <span>Do Work (Tools)</span>
+            <span>Tools</span>
           </label>
+          <button type="button" id="clear-chat-btn" class="btn btn-ghost btn-sm" title="Clear messages in this chat">
+            Clear Chat
+          </button>
         </div>
       </header>
 
-      <section class="messages scroller" id="messages" aria-live="polite">
+      <section class="messages scroller" id="messages" aria-live="polite" aria-label="Chat messages">
         <div class="empty-state" id="empty-state">
-          <h2>Ready on your Linux Desktop</h2>
-          <p>Chat offline with a lightweight local model (Ollama / llama.cpp) or connect your OpenAI, Anthropic, Gemini, or OpenRouter API key.</p>
+          <h2 id="empty-heading">Ready on your Desktop</h2>
+          <p>Chat offline with a lightweight local model (Ollama / LM Studio / llama.cpp) or use your OpenAI, Anthropic, Gemini, or OpenRouter API key.</p>
           <div class="quick-prompts">
-            <button type="button" class="quick-btn" data-prompt="Check my Linux PC RAM, CPU, and disk space.">Check my PC specs</button>
+            <button type="button" class="quick-btn" data-prompt="Check my PC RAM, CPU cores, OS, and disk space.">Check my PC specs</button>
             <button type="button" class="quick-btn" data-prompt="List the files in my workspace directory.">List workspace files</button>
-            <button type="button" class="quick-btn" data-prompt="Write a small Python script to organize files by extension in a folder.">Write a file-organizer script</button>
+            <button type="button" class="quick-btn" data-prompt="Write a small Python script to organize files by extension in a folder.">File-organizer script</button>
           </div>
+          <p class="empty-hint" id="empty-key-hint" hidden>
+            No API key saved for the active cloud provider yet — click <strong>Settings &amp; API Keys</strong> to add one or switch to offline Ollama.
+          </p>
         </div>
       </section>
 
@@ -61,10 +91,11 @@
         <textarea
           id="prompt-input"
           rows="1"
-          placeholder="Ask anything or tell LocalDesk AI what work to do on your PC..."
+          placeholder="Ask anything or tell LocalDesk AI what work to do on your PC... (Enter to send, Shift+Enter newline)"
           aria-label="Message input"
           required
         ></textarea>
+        <button type="button" id="stop-btn" class="btn btn-danger-ghost" hidden>Stop</button>
         <button type="submit" id="send-btn" class="btn btn-primary">Send</button>
       </form>
     </main>
@@ -94,7 +125,7 @@
 
         <label class="field field-full">
           <span>Workspace Directory (where AI reads/writes/runs commands)</span>
-          <input type="text" id="workspace-dir" placeholder="/home/user">
+          <input type="text" id="workspace-dir" placeholder="/home/user or C:\Users\you" spellcheck="false">
         </label>
       </div>
 
@@ -109,18 +140,42 @@
         <div class="form-grid">
           <label class="field field-full">
             <span>Base URL</span>
-            <input type="url" id="provider-base-url" placeholder="http://127.0.0.1:11434">
+            <input type="url" id="provider-base-url" placeholder="http://127.0.0.1:11434" spellcheck="false" autocomplete="off">
           </label>
 
-          <label class="field">
+          <label class="field field-full">
             <span>Model Name</span>
-            <input type="text" id="provider-model" placeholder="qwen2.5:3b">
+            <input type="text" id="provider-model" placeholder="qwen2.5:3b" list="model-suggestions" spellcheck="false" autocomplete="off">
+            <datalist id="model-suggestions"></datalist>
           </label>
 
-          <label class="field" id="api-key-field">
-            <span>API Key <small id="api-key-status"></small></span>
-            <input type="password" id="provider-api-key" placeholder="Paste new API key (leave blank to keep saved)" autocomplete="off">
-          </label>
+          <div class="field field-full" id="api-key-field">
+            <div class="key-label-row">
+              <label for="provider-api-key">API Key</label>
+              <span class="key-status-pill" id="api-key-status">Not set</span>
+            </div>
+            <div class="key-input-row">
+              <input
+                type="password"
+                id="provider-api-key"
+                placeholder="Paste API key and click Save Settings"
+                autocomplete="new-password"
+                spellcheck="false"
+              >
+              <button type="button" id="toggle-key-visibility-btn" class="btn btn-ghost btn-sm" aria-label="Show saved API key">
+                Show
+              </button>
+              <button type="button" id="clear-key-btn" class="btn btn-danger-ghost btn-sm" hidden>
+                Remove
+              </button>
+            </div>
+            <small class="hint" id="api-key-hint">Keys are stored locally on your PC and stay saved after refresh.</small>
+          </div>
+        </div>
+
+        <div class="test-row">
+          <button type="button" id="test-conn-btn" class="btn btn-ghost btn-sm">Test Connection</button>
+          <span id="test-conn-status" class="test-status" role="status"></span>
         </div>
 
         <div id="ollama-models-box" class="ollama-box" hidden>
@@ -130,20 +185,56 @@
           </div>
           <div id="ollama-models-list" class="ollama-list"></div>
           <p class="hint">
-            Tip for 12GB RAM Linux PC: <code>ollama pull qwen2.5:3b</code> (~2 GB) or <code>ollama pull qwen2.5-coder:7b</code> (~4.7 GB).
+            Tip for 12 GB RAM PC: <code>ollama pull qwen2.5:3b</code> (~2 GB), <code>ollama pull llama3.2:3b</code> (~2 GB), or <code>ollama pull qwen2.5-coder:7b</code> (~4.7 GB).
           </p>
         </div>
       </div>
 
+      <details class="advanced-box">
+        <summary>Advanced (Temperature, Max Tokens &amp; System Prompt)</summary>
+        <div class="form-grid advanced-grid">
+          <label class="field">
+            <span>Temperature (0.0 – 2.0)</span>
+            <input type="number" id="setting-temperature" min="0" max="2" step="0.1" value="0.3">
+          </label>
+          <label class="field">
+            <span>Max Output Tokens</span>
+            <input type="number" id="setting-max-tokens" min="64" max="32768" step="64" value="2048">
+          </label>
+          <label class="field field-full">
+            <span>System Prompt</span>
+            <textarea id="setting-system-prompt" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+
+      <p class="hint config-path-hint" id="config-path-hint"></p>
+
       <div class="dialog-actions">
-        <button type="button" id="clear-key-btn" class="btn btn-danger-ghost">Clear Saved API Key</button>
         <div class="spacer"></div>
         <button type="button" id="cancel-settings-btn" class="btn btn-ghost">Cancel</button>
-        <button type="submit" class="btn btn-primary">Save Settings</button>
+        <button type="submit" id="save-settings-btn" class="btn btn-primary">Save Settings</button>
       </div>
     </form>
   </dialog>
 
-  <script src="/app.js"></script>
+  <!-- Clear Confirmation Modal -->
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="confirm-title">Confirm Action</h1>
+    </div>
+    <div class="dialog-body">
+      <p id="confirm-message" class="confirm-msg"></p>
+      <form method="dialog" class="dialog-actions">
+        <div class="spacer"></div>
+        <button value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+        <button value="confirm" id="confirm-ok-btn" class="btn btn-danger">Clear</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Non-modal toast region -->
+  <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
+  <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>

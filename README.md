@@ -1,42 +1,33 @@
 # LocalDesk AI
 
-A ultra-lightweight (~25 MB RAM, zero external Python dependencies) AI assistant for **Linux Desktop** that supports:
-- **Offline Local LLMs** via **Ollama** or **llama.cpp / LM Studio** (ideal for 12 GB RAM PCs)
-- **Cloud API Keys**: **OpenAI**, **Anthropic (Claude)**, **Google Gemini**, **OpenRouter**, or any **Custom OpenAI-Compatible** endpoint
-- **Chat + Real Desktop Work**: Reads/writes files, lists/searches directories, checks system specs, and runs shell commands — with an **Ask Before Running (Safe)** approval mode or **Auto-Run** mode.
+An ultra-lightweight (~25 MB RAM, zero external Python dependencies) AI assistant for **Linux & Windows Desktop** that supports:
+- **Offline Local LLMs** via **Ollama** or **LM Studio / llama.cpp** (ideal for 12 GB RAM PCs)
+- **Cloud API Keys**: **OpenAI**, **Anthropic (Claude)**, **Google Gemini** (with full `thoughtSignature` tool-calling support), **OpenRouter**, or any **Custom OpenAI-Compatible** endpoint
+- **Chat + Real Desktop Work**: Reads/writes files, lists/searches directories, checks system specs (Linux `/proc/meminfo` & Windows `GlobalMemoryStatusEx`), and runs shell commands (`bash` on Linux/macOS, PowerShell on Windows) — with **Ask Before Running (Safe)** approval prompts or **Auto-Run** mode.
+- **Polished Web UI**: Clear Chat / Clear All dialogs, chat search, API key saved badge with Show/Test/Remove controls (keys stay saved locally in `config.json`), copy buttons for replies & code blocks, Stop button, gzip/ETag caching, and responsive light/dark design.
 
-## Quick Start (Linux)
+## Quick Start
 
+### Linux
 ```bash
+git clone https://github.com/Usersndbdbdb/localdesk-ai.git
 cd localdesk-ai
-python3 localdesk.py --open
-```
-
-Or install as a Linux desktop app & command:
-```bash
 ./install.sh
 localdesk-ai --open
 ```
 
-## Recommended Offline Models for a 12 GB RAM Linux PC
-
-Install [Ollama](https://ollama.com):
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
+### Windows
+Double-click `start-windows.bat`, or run in PowerShell / CMD:
+```powershell
+git clone https://github.com/Usersndbdbdb/localdesk-ai.git
+cd localdesk-ai
+python localdesk.py --open
 ```
 
-Pick a lightweight quantized model that leaves plenty of RAM for your OS & browser:
-- **Fastest & Lightest (~2.0 GB RAM)**:
-  ```bash
-  ollama pull qwen2.5:3b
-  ```
-- **Great General / Chat (~2.0 GB RAM)**:
-  ```bash
-  ollama pull llama3.2:3b
-  ```
-- **Best for Coding & Doing Work (~4.7 GB RAM, fits comfortably in 12 GB)**:
-  ```bash
-  ollama pull qwen2.5-coder:7b
-  ```
+## Recommended Offline Models for a 12 GB RAM PC
 
-Open **Settings & API Keys** in the LocalDesk AI sidebar to switch between **Offline Ollama** and **API Key** providers anytime. API keys are saved locally with `0600` permissions in `~/.local/share/localdesk-ai/config.json`.
+Install [Ollama](https://ollama.com):
+- **Fastest & Lightest (~2.0 GB RAM)**: `ollama pull qwen2.5:3b` or `ollama pull llama3.2:3b`
+- **Best for Coding & Doing Work (~4.7 GB RAM)**: `ollama pull qwen2.5-coder:7b`
+
+Open **Settings & API Keys** to switch providers, paste API keys (saved locally in `~/.local/share/localdesk-ai/config.json` with `0600` permissions on Linux/macOS), click **Show** to inspect a saved key, or click **Test Connection**.

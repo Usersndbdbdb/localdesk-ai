@@ -1,9 +1,12 @@
-"""Lightweight HTTP + SSE server for LocalDesk AI."""
+"""Lightweight HTTP + SSE server for LocalDesk AI (with gzip, ETag, Origin check, and Clear/Test/Reveal APIs)."""
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import mimetypes
+import platform
 import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,10 +16,51 @@ from urllib.parse import urlparse
 
 from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
-from backend.providers import list_ollama_models
+from backend.providers import list_ollama_models, test_provider_connection
 from backend.tools import execute_tool
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+# Ensure correct MIME types even on Windows where registry mappings can be stale
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+}
+
+_STATIC_CACHE: dict[str, tuple[float, bytes, bytes, str, str]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _is_local_origin(origin: str | None, host_header: str | None = None) -> bool:
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return True
+    if host_header and parsed.netloc == host_header:
+        return True
+    return False
+
+
+def _load_static_cached(target: Path) -> tuple[bytes, bytes, str, str]:
+    key = str(target)
+    mtime = target.stat().st_mtime
+    with _CACHE_LOCK:
+        cached = _STATIC_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1], cached[2], cached[3], cached[4]
+    raw = target.read_bytes()
+    gz = gzip.compress(raw, compresslevel=6)
+    etag = f'"{hashlib.md5(raw).hexdigest()[:16]}"'
+    ctype = CONTENT_TYPES.get(target.suffix.lower()) or (
+        f"{mimetypes.guess_type(str(target))[0] or 'application/octet-stream'}; charset=utf-8"
+    )
+    with _CACHE_LOCK:
+        _STATIC_CACHE[key] = (mtime, raw, gz, etag, ctype)
+    return raw, gz, etag, ctype
 
 
 class LocalDeskHandler(BaseHTTPRequestHandler):
@@ -24,7 +68,6 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
     db: HistoryDB = None  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Keep terminal output clean; only log errors if needed
         pass
 
     def _send_json(self, status: int, data: Any) -> None:
@@ -33,12 +76,15 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
+            return {}
+        if length > 2_000_000:
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
@@ -47,20 +93,43 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def _check_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not _is_local_origin(origin, self.headers.get("Host")):
+            self._send_json(403, {"error": "Cross-origin requests are blocked for security."})
+            return False
+        return True
+
     def _serve_static(self, rel_path: str) -> None:
         safe_rel = rel_path.lstrip("/") or "index.html"
         target = (WEB_DIR / safe_rel).resolve()
         if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
             self._send_json(404, {"error": "Not found"})
             return
-        ctype, _ = mimetypes.guess_type(str(target))
-        content = target.read_bytes()
+
+        raw, gz, etag, ctype = _load_static_cached(target)
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+
+        accept_enc = self.headers.get("Accept-Encoding", "")
+        use_gz = "gzip" in accept_enc and len(raw) > 512
+        payload = gz if use_gz else raw
+
         self.send_response(200)
-        self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("ETag", etag)
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.end_headers()
-        self.wfile.write(content)
+        self.wfile.write(payload)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -73,7 +142,14 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             cfg = load_config()
             sys_txt = execute_tool("system_info", {}, cfg.get("workspace_dir", "."))
-            self._send_json(200, {"status": "ok", "system_info": sys_txt})
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "os_name": platform.system(),
+                    "system_info": sys_txt,
+                },
+            )
             return
 
         if path == "/api/config":
@@ -90,8 +166,9 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"conversations": self.db.list_conversations()})
             return
 
-        if path.startswith("/api/conversations/") and path.endswith("/messages"):
-            cid = path.split("/")[3]
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "conversations" and parts[3] == "messages":
+            cid = parts[2]
             conv = self.db.get_conversation(cid)
             if not conv:
                 self._send_json(404, {"error": "Conversation not found"})
@@ -102,6 +179,8 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        if not self._check_origin():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
@@ -112,9 +191,15 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                 if key in body and isinstance(body[key], str):
                     cfg[key] = body[key]
             if "temperature" in body:
-                cfg["temperature"] = float(body["temperature"])
+                try:
+                    cfg["temperature"] = max(0.0, min(2.0, float(body["temperature"])))
+                except (TypeError, ValueError):
+                    pass
             if "max_tokens" in body:
-                cfg["max_tokens"] = int(body["max_tokens"])
+                try:
+                    cfg["max_tokens"] = max(64, min(32768, int(body["max_tokens"])))
+                except (TypeError, ValueError):
+                    pass
 
             if isinstance(body.get("providers"), dict):
                 for pid, pdata in body["providers"].items():
@@ -131,6 +216,32 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
 
             save_config(cfg)
             self._send_json(200, redact_config(cfg))
+            return
+
+        if path == "/api/config/reveal":
+            pid = str(body.get("provider_id") or "")
+            cfg = load_config()
+            pdata = cfg.get("providers", {}).get(pid)
+            if not pdata:
+                self._send_json(404, {"error": "Provider not found"})
+                return
+            self._send_json(200, {"provider_id": pid, "api_key": pdata.get("api_key") or ""})
+            return
+
+        if path == "/api/config/test":
+            pid = str(body.get("provider_id") or "")
+            cfg = load_config()
+            saved = dict(cfg.get("providers", {}).get(pid) or {})
+            if not saved:
+                self._send_json(404, {"error": "Provider not found"})
+                return
+            for field in ("type", "base_url", "model", "offline"):
+                if field in body and body[field] is not None:
+                    saved[field] = body[field]
+            if isinstance(body.get("api_key"), str) and body["api_key"].strip():
+                saved["api_key"] = body["api_key"].strip()
+            result = test_provider_connection(saved)
+            self._send_json(200, result)
             return
 
         if path == "/api/conversations":
@@ -153,13 +264,28 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_DELETE(self) -> None:
+        if not self._check_origin():
+            return
         parsed = urlparse(self.path)
-        path = parsed.path
-        if path.startswith("/api/conversations/"):
-            cid = path.split("/")[3]
+        parts = [p for p in parsed.path.split("/") if p]
+
+        if parts == ["api", "conversations"]:
+            count = self.db.clear_all_conversations()
+            self._send_json(200, {"cleared": count})
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "conversations" and parts[3] == "messages":
+            cid = parts[2]
+            ok = self.db.clear_conversation(cid)
+            self._send_json(200 if ok else 404, {"cleared": cid, "ok": ok})
+            return
+
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "conversations":
+            cid = parts[2]
             self.db.delete_conversation(cid)
             self._send_json(200, {"deleted": cid})
             return
+
         self._send_json(404, {"error": "Not found"})
 
     def _handle_chat_sse(self, body: dict[str, Any]) -> None:
@@ -177,6 +303,7 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
 
         cfg = load_config()
         ev_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        cancel_event = threading.Event()
 
         def emit(ev_type: str, data: dict[str, Any]) -> None:
             ev_queue.put((ev_type, data))
@@ -190,6 +317,7 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                     user_message=message,
                     emit=emit,
                     enable_tools=enable_tools,
+                    cancel_event=cancel_event,
                 )
             except Exception as exc:
                 emit("error", {"message": f"Internal error: {exc}"})
@@ -200,6 +328,7 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self.end_headers()
 
@@ -219,8 +348,8 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                     break
                 ev_type, data = item
                 write_sse(ev_type, data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            cancel_event.set()
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, db: HistoryDB | None = None) -> ThreadingHTTPServer:

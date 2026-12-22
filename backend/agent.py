@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import re
 import threading
 import uuid
@@ -27,19 +28,28 @@ def resolve_approval(approval_id: str, approved: bool) -> bool:
         return True
 
 
-def _wait_for_approval(approval_id: str, timeout: float = 300.0) -> bool:
+def _wait_for_approval(
+    approval_id: str,
+    timeout: float = 300.0,
+    cancel_event: threading.Event | None = None,
+) -> bool:
     ev = threading.Event()
     with _APPROVAL_LOCK:
         _PENDING_APPROVALS[approval_id] = {"event": ev, "approved": False}
     try:
-        signaled = ev.wait(timeout=timeout)
-        with _APPROVAL_LOCK:
-            entry = _PENDING_APPROVALS.pop(approval_id, None)
-            return bool(signaled and entry and entry.get("approved"))
-    except Exception:
+        elapsed = 0.0
+        while elapsed < timeout:
+            if cancel_event and cancel_event.is_set():
+                return False
+            if ev.wait(timeout=0.5):
+                with _APPROVAL_LOCK:
+                    entry = _PENDING_APPROVALS.pop(approval_id, None)
+                    return bool(entry and entry.get("approved"))
+            elapsed += 0.5
+        return False
+    finally:
         with _APPROVAL_LOCK:
             _PENDING_APPROVALS.pop(approval_id, None)
-        return False
 
 
 def _extract_fallback_tool_call(text: str) -> list[dict[str, Any]]:
@@ -67,12 +77,11 @@ def run_agent_turn(
     user_message: str,
     emit: Callable[[str, dict[str, Any]], None],
     enable_tools: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """Process one user turn, running tools as needed and persisting messages."""
-    # Save user message
     db.add_message(conversation_id, "user", user_message)
 
-    # Auto-title new conversations from the first user message
     conv = db.get_conversation(conversation_id)
     if conv and conv.get("title") in ("New Chat", ""):
         short_title = " ".join(user_message.strip().split())[:48]
@@ -89,14 +98,15 @@ def run_agent_turn(
 
     workspace_dir = cfg.get("workspace_dir") or "."
     execution_mode = cfg.get("execution_mode", "ask")
+    os_name = platform.system()
     system_prompt = cfg.get("system_prompt") or ""
     if enable_tools:
         system_prompt += (
-            f"\n\nCurrent workspace directory: {workspace_dir}. "
+            f"\n\nHost OS: {os_name}. Current workspace directory: {workspace_dir}. "
             "Use tools when the user asks you to inspect files, check the system, or perform tasks."
         )
 
-    # Load recent conversation history (keep last 24 messages so small local LLMs stay fast)
+    # Keep recent conversation history compact so small local LLMs stay fast on 12 GB RAM
     history = db.get_messages(conversation_id)[-24:]
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for h in history:
@@ -107,7 +117,17 @@ def run_agent_turn(
     max_steps = 8
 
     for _step in range(max_steps):
-        emit("thinking", {"provider": provider_cfg.get("label", provider_id), "model": provider_cfg.get("model", "")})
+        if cancel_event and cancel_event.is_set():
+            emit("done", {"cancelled": True})
+            return
+
+        emit(
+            "thinking",
+            {
+                "provider": provider_cfg.get("label", provider_id),
+                "model": provider_cfg.get("model", ""),
+            },
+        )
         try:
             resp = chat_completion(
                 provider_cfg=provider_cfg,
@@ -121,13 +141,17 @@ def run_agent_turn(
             emit("done", {})
             return
 
+        if cancel_event and cancel_event.is_set():
+            emit("done", {"cancelled": True})
+            return
+
         content = resp.get("content") or ""
         tool_calls = resp.get("tool_calls") or []
+        gemini_parts = resp.get("gemini_parts")
         if enable_tools and not tool_calls:
             tool_calls = _extract_fallback_tool_call(content)
 
         if not tool_calls:
-            # Final assistant answer
             db.add_message(
                 conversation_id,
                 "assistant",
@@ -138,10 +162,21 @@ def run_agent_turn(
             emit("done", {})
             return
 
-        # Record assistant tool-call message in LLM context
-        llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        # Record assistant tool-call message in LLM context, preserving Gemini thoughtSignature parts verbatim
+        assistant_ctx: dict[str, Any] = {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": tool_calls,
+        }
+        if gemini_parts:
+            assistant_ctx["gemini_parts"] = gemini_parts
+        llm_messages.append(assistant_ctx)
 
         for tc in tool_calls:
+            if cancel_event and cancel_event.is_set():
+                emit("done", {"cancelled": True})
+                return
+
             tname = tc["name"]
             targs = tc.get("arguments") or {}
             tid = tc.get("id") or str(uuid.uuid4())[:8]
@@ -160,7 +195,10 @@ def run_agent_turn(
                         "arguments": targs,
                     },
                 )
-                approved = _wait_for_approval(approval_id)
+                approved = _wait_for_approval(approval_id, cancel_event=cancel_event)
+                if cancel_event and cancel_event.is_set():
+                    emit("done", {"cancelled": True})
+                    return
             else:
                 emit("tool_start", {"tool_id": tid, "name": tname, "arguments": targs})
 
@@ -187,16 +225,16 @@ def run_agent_turn(
                 result,
                 meta={"name": tname, "arguments": targs, "status": status},
             )
-            llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tid,
-                    "name": tname,
-                    "content": result,
-                }
-            )
+            tool_ctx: dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": tid,
+                "name": tname,
+                "content": result,
+            }
+            if tc.get("raw_id"):
+                tool_ctx["raw_tool_call_id"] = tc["raw_id"]
+            llm_messages.append(tool_ctx)
 
-    # If max_steps reached, wrap up
     final_msg = "Reached the maximum number of tool steps for this turn. Let me know if you want me to continue."
     db.add_message(conversation_id, "assistant", final_msg)
     emit("assistant_message", {"content": final_msg})

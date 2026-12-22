@@ -1,9 +1,11 @@
-"""Unified LLM provider client (Ollama offline, llama.cpp, OpenAI, Anthropic, Gemini, OpenRouter)."""
+"""Unified LLM provider client (Ollama offline, LM Studio/llama.cpp, OpenAI, Anthropic, Gemini, OpenRouter)."""
 
 from __future__ import annotations
 
+import copy
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -11,6 +13,22 @@ from typing import Any
 
 class ProviderError(Exception):
     """Raised when an LLM provider returns an error or is unreachable."""
+
+
+def _friendly_connection_error(url: str, reason: Any) -> str:
+    text = str(reason)
+    if "10061" in text or "Connection refused" in text or "actively refused" in text:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or "localhost"
+        port = parsed.port
+        hint = (
+            f"Nothing is listening on {host}:{port}. "
+            "If using Ollama, start it (`ollama serve`, port 11434). "
+            "If using LM Studio, start the local server (usually port 1234). "
+            "If using a cloud API (Gemini / OpenAI / Anthropic / OpenRouter), select that provider in Settings instead of Custom."
+        )
+        return f"Connection refused ({url}): {hint}"
+    return f"Connection failed ({url}): {reason}"
 
 
 def _http_json(
@@ -36,9 +54,9 @@ def _http_json(
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        raise ProviderError(f"HTTP {exc.code}: {err_body[:500]}") from exc
+        raise ProviderError(f"HTTP {exc.code}: {err_body[:800]}") from exc
     except urllib.error.URLError as exc:
-        raise ProviderError(f"Connection failed ({url}): {exc.reason}") from exc
+        raise ProviderError(_friendly_connection_error(url, exc.reason)) from exc
     except Exception as exc:
         raise ProviderError(f"Request error: {exc}") from exc
 
@@ -60,6 +78,82 @@ def list_ollama_models(base_url: str = "http://127.0.0.1:11434") -> dict[str, An
         return {"online": True, "models": models}
     except ProviderError as exc:
         return {"online": False, "models": [], "error": str(exc)}
+
+
+def test_provider_connection(provider_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Quickly verify connectivity and credentials without incurring large token usage."""
+    ptype = provider_cfg.get("type", "openai")
+    base_url = (provider_cfg.get("base_url") or "").rstrip("/")
+    api_key = (provider_cfg.get("api_key") or "").strip()
+    model = (provider_cfg.get("model") or "").strip()
+
+    if not base_url:
+        return {"ok": False, "message": "Base URL is required."}
+
+    if not provider_cfg.get("offline") and ptype in ("openai", "anthropic", "gemini") and not api_key:
+        return {"ok": False, "message": "API key is missing for this cloud provider."}
+
+    try:
+        if ptype == "ollama":
+            res = list_ollama_models(base_url)
+            if not res["online"]:
+                return {"ok": False, "message": res.get("error") or "Ollama is unreachable."}
+            names = [m["name"] for m in res.get("models", [])]
+            if model and names and model not in names:
+                return {
+                    "ok": True,
+                    "message": f"Connected to Ollama ({len(names)} models found). Note: '{model}' is not pulled yet.",
+                }
+            return {
+                "ok": True,
+                "message": f"Connected to Ollama ({len(names)} model(s) installed).",
+            }
+
+        if ptype == "gemini":
+            qs = urllib.parse.urlencode({"key": api_key})
+            if model:
+                clean_model = model.removeprefix("models/")
+                _http_json(f"{base_url}/models/{urllib.parse.quote(clean_model, safe='')}?{qs}", timeout=12)
+                return {"ok": True, "message": f"Connected to Gemini! Model '{clean_model}' is available."}
+            data = _http_json(f"{base_url}/models?{qs}", timeout=12)
+            count = len(data.get("models") or [])
+            return {"ok": True, "message": f"Connected to Gemini ({count} models accessible)."}
+
+        if ptype == "anthropic":
+            if not model:
+                return {"ok": False, "message": "Model name is required to test Anthropic."}
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+            }
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            _http_json(f"{base_url}/v1/messages", payload=payload, headers=headers, timeout=15)
+            return {"ok": True, "message": f"Connected to Anthropic! Model '{model}' responded."}
+
+        # OpenAI / OpenRouter / llama.cpp / LM Studio / Custom
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            data = _http_json(f"{base_url}/models", headers=headers, timeout=10)
+            count = len(data.get("data") or [])
+            return {"ok": True, "message": f"Connected! Endpoint reachable ({count} models listed)."}
+        except ProviderError as exc:
+            # Some OpenAI-compatible servers disable /models; fall back to a 1-token chat ping
+            if model and ("404" in str(exc) or "405" in str(exc)):
+                _http_json(
+                    f"{base_url}/chat/completions",
+                    payload={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 1,
+                    },
+                    headers=headers,
+                    timeout=15,
+                )
+                return {"ok": True, "message": f"Connected! Model '{model}' responded."}
+            raise
+    except ProviderError as exc:
+        return {"ok": False, "message": str(exc)}
 
 
 def _parse_args(raw_args: Any) -> dict[str, Any]:
@@ -84,8 +178,8 @@ def chat_completion(
     """Send a chat completion request to the configured provider."""
     ptype = provider_cfg.get("type", "openai")
     base_url = (provider_cfg.get("base_url") or "").rstrip("/")
-    api_key = provider_cfg.get("api_key") or ""
-    model = provider_cfg.get("model") or ""
+    api_key = (provider_cfg.get("api_key") or "").strip()
+    model = (provider_cfg.get("model") or "").strip()
 
     if not model:
         raise ProviderError("No model configured for the active provider.")
@@ -184,21 +278,25 @@ def _call_openai(
                 }
             )
         elif role == "assistant" and m.get("tool_calls"):
+            serialized_tcs = []
+            for tc in m["tool_calls"]:
+                entry: dict[str, Any] = {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": json.dumps(tc["arguments"]),
+                    },
+                }
+                # Preserve provider extensions (e.g., Gemini thought_signature via OpenAI compat / OpenRouter)
+                if tc.get("extra_content"):
+                    entry["extra_content"] = tc["extra_content"]
+                serialized_tcs.append(entry)
             oai_msgs.append(
                 {
                     "role": "assistant",
                     "content": m.get("content") or None,
-                    "tool_calls": [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": json.dumps(tc["arguments"]),
-                            },
-                        }
-                        for tc in m["tool_calls"]
-                    ],
+                    "tool_calls": serialized_tcs,
                 }
             )
         else:
@@ -223,13 +321,14 @@ def _call_openai(
     tool_calls = []
     for tc in message.get("tool_calls") or []:
         fn = tc.get("function") or {}
-        tool_calls.append(
-            {
-                "id": tc.get("id") or str(uuid.uuid4())[:8],
-                "name": fn.get("name", ""),
-                "arguments": _parse_args(fn.get("arguments")),
-            }
-        )
+        item: dict[str, Any] = {
+            "id": tc.get("id") or str(uuid.uuid4())[:8],
+            "name": fn.get("name", ""),
+            "arguments": _parse_args(fn.get("arguments")),
+        }
+        if tc.get("extra_content"):
+            item["extra_content"] = copy.deepcopy(tc["extra_content"])
+        tool_calls.append(item)
     return {"content": message.get("content") or "", "tool_calls": tool_calls}
 
 
@@ -243,24 +342,28 @@ def _call_anthropic(
     max_tokens: int,
 ) -> dict[str, Any]:
     system_parts = []
-    anth_msgs = []
+    anth_msgs: list[dict[str, Any]] = []
     for m in messages:
         role = m["role"]
         if role == "system":
             system_parts.append(m.get("content") or "")
         elif role == "tool":
-            anth_msgs.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.get("tool_call_id", "call_0"),
-                            "content": m.get("content") or "",
-                        }
-                    ],
-                }
-            )
+            block = {
+                "type": "tool_result",
+                "tool_use_id": m.get("tool_call_id", "call_0"),
+                "content": m.get("content") or "",
+            }
+            # Group consecutive tool results into a single user turn as Anthropic requires
+            if (
+                anth_msgs
+                and anth_msgs[-1]["role"] == "user"
+                and isinstance(anth_msgs[-1]["content"], list)
+                and anth_msgs[-1]["content"]
+                and anth_msgs[-1]["content"][0].get("type") == "tool_result"
+            ):
+                anth_msgs[-1]["content"].append(block)
+            else:
+                anth_msgs.append({"role": "user", "content": [block]})
         elif role == "assistant" and m.get("tool_calls"):
             blocks: list[dict[str, Any]] = []
             if m.get("content"):
@@ -327,31 +430,49 @@ def _call_gemini(
     max_tokens: int,
 ) -> dict[str, Any]:
     system_parts = []
-    contents = []
+    contents: list[dict[str, Any]] = []
+
     for m in messages:
         role = m["role"]
         if role == "system":
             system_parts.append(m.get("content") or "")
         elif role == "tool":
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": {
-                                "name": m.get("name", "tool"),
-                                "response": {"result": m.get("content") or ""},
-                            }
-                        }
-                    ],
-                }
-            )
+            fn_resp: dict[str, Any] = {
+                "name": m.get("name", "tool"),
+                "response": {"result": m.get("content") or ""},
+            }
+            if m.get("raw_tool_call_id"):
+                fn_resp["id"] = m["raw_tool_call_id"]
+            fr_part = {"functionResponse": fn_resp}
+            # Group parallel tool results into ONE user turn, matching Gemini's strict contract
+            if (
+                contents
+                and contents[-1]["role"] == "user"
+                and contents[-1]["parts"]
+                and "functionResponse" in contents[-1]["parts"][0]
+            ):
+                contents[-1]["parts"].append(fr_part)
+            else:
+                contents.append({"role": "user", "parts": [fr_part]})
+        elif role == "assistant" and m.get("gemini_parts"):
+            # Preserve exact model parts verbatim (includes thoughtSignature, thought flags, functionCall ids)
+            contents.append({"role": "model", "parts": copy.deepcopy(m["gemini_parts"])})
         elif role == "assistant" and m.get("tool_calls"):
             parts: list[dict[str, Any]] = []
             if m.get("content"):
                 parts.append({"text": m["content"]})
-            for tc in m["tool_calls"]:
-                parts.append({"functionCall": {"name": tc["name"], "args": tc["arguments"]}})
+            for idx, tc in enumerate(m["tool_calls"]):
+                fc: dict[str, Any] = {"name": tc["name"], "args": tc["arguments"]}
+                if tc.get("raw_id"):
+                    fc["id"] = tc["raw_id"]
+                part: dict[str, Any] = {"functionCall": fc}
+                sig = tc.get("thought_signature")
+                if sig:
+                    part["thoughtSignature"] = sig
+                elif idx == 0:
+                    # Fallback only when replaying synthetic/cross-model tool calls lacking a Gemini signature
+                    part["thoughtSignature"] = "skip_thought_signature_validator"
+                parts.append(part)
             contents.append({"role": "model", "parts": parts})
         else:
             g_role = "model" if role == "assistant" else "user"
@@ -380,22 +501,36 @@ def _call_gemini(
             }
         ]
 
-    url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+    qs = urllib.parse.urlencode({"key": api_key})
+    safe_model = urllib.parse.quote(model.removeprefix("models/"), safe="")
+    url = f"{base_url}/models/{safe_model}:generateContent?{qs}"
     res = _http_json(url, payload=payload, timeout=120)
     cand = (res.get("candidates") or [{}])[0]
-    parts = (cand.get("content") or {}).get("parts") or []
+    raw_parts = (cand.get("content") or {}).get("parts") or []
+
     text_parts = []
     tool_calls = []
-    for p in parts:
-        if "text" in p:
+    for p in raw_parts:
+        # Skip internal thinking summary parts from visible assistant text while still keeping them in raw_parts
+        if "text" in p and not p.get("thought"):
             text_parts.append(p["text"])
         elif "functionCall" in p:
             fc = p["functionCall"]
-            tool_calls.append(
-                {
-                    "id": str(uuid.uuid4())[:8],
-                    "name": fc.get("name", ""),
-                    "arguments": _parse_args(fc.get("args")),
-                }
-            )
-    return {"content": "\n".join(text_parts).strip(), "tool_calls": tool_calls}
+            raw_id = fc.get("id")
+            sig = p.get("thoughtSignature") or p.get("thought_signature")
+            tc_entry: dict[str, Any] = {
+                "id": raw_id or str(uuid.uuid4())[:8],
+                "name": fc.get("name", ""),
+                "arguments": _parse_args(fc.get("args")),
+            }
+            if raw_id:
+                tc_entry["raw_id"] = raw_id
+            if sig:
+                tc_entry["thought_signature"] = sig
+            tool_calls.append(tc_entry)
+
+    return {
+        "content": "\n".join(text_parts).strip(),
+        "tool_calls": tool_calls,
+        "gemini_parts": copy.deepcopy(raw_parts) if raw_parts else None,
+    }

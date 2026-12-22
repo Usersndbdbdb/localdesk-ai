@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-# Point data dir to a temp directory before importing backend
 _TMP_DIR = tempfile.mkdtemp(prefix="localdesk_test_")
 os.environ["LOCALDESK_DATA_DIR"] = _TMP_DIR
-
-import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -30,13 +29,24 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            body = json.dumps({"data": [{"id": "mock-3b"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         _ = self.rfile.read(length)
         MockOpenAIHandler.call_count += 1
 
         if MockOpenAIHandler.call_count == 1:
-            # First turn: request read-only system_info tool
             resp = {
                 "choices": [
                     {
@@ -55,13 +65,104 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 ]
             }
         else:
-            # Second turn: return final answer
             resp = {
                 "choices": [
                     {
                         "message": {
                             "role": "assistant",
-                            "content": "Your Linux system info was checked successfully.",
+                            "content": "Your system info was checked successfully.",
+                        }
+                    }
+                ]
+            }
+
+        body = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class MockGeminiHandler(BaseHTTPRequestHandler):
+    call_count = 0
+    seen_payloads: list[dict] = []
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        body = json.dumps({"name": "models/gemini-2.5-flash"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        MockGeminiHandler.seen_payloads.append(payload)
+        MockGeminiHandler.call_count += 1
+
+        if MockGeminiHandler.call_count == 1:
+            # Emit thought summary + parallel function calls where ONLY the first has thoughtSignature
+            resp = {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {
+                                    "functionCall": {"name": "system_info", "args": {}, "id": "gem_fc_1"},
+                                    "thoughtSignature": "SIG_ABC_123",
+                                },
+                                {
+                                    "functionCall": {"name": "list_dir", "args": {}, "id": "gem_fc_2"},
+                                },
+                            ],
+                        }
+                    }
+                ]
+            }
+        else:
+            # Strict Gemini 3+ style verification:
+            # 1. model turn must echo thoughtSignature verbatim on first functionCall part
+            # 2. parallel functionResponses must be grouped in a SINGLE user content turn
+            contents = payload.get("contents", [])
+            model_turns = [c for c in contents if c.get("role") == "model"]
+            last_model_parts = model_turns[-1]["parts"] if model_turns else []
+            fc_parts = [p for p in last_model_parts if "functionCall" in p]
+            has_sig = bool(fc_parts) and fc_parts[0].get("thoughtSignature") == "SIG_ABC_123"
+            last_user = contents[-1]
+            fr_parts = [p for p in last_user.get("parts", []) if "functionResponse" in p]
+            grouped_ok = last_user.get("role") == "user" and len(fr_parts) == 2 and fr_parts[0]["functionResponse"].get("id") == "gem_fc_1"
+
+            if not has_sig or not grouped_ok:
+                err = json.dumps(
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": f"Validation failed: has_sig={has_sig}, grouped_ok={grouped_ok}",
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            resp = {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "Gemini checked both tools with thoughtSignature preserved!"}
+                            ],
                         }
                     }
                 ]
@@ -82,6 +183,10 @@ class LocalDeskTests(unittest.TestCase):
         cls.mock_port = cls.mock_llm.server_address[1]
         threading.Thread(target=cls.mock_llm.serve_forever, daemon=True).start()
 
+        cls.mock_gemini = ThreadingHTTPServer(("127.0.0.1", 0), MockGeminiHandler)
+        cls.gemini_port = cls.mock_gemini.server_address[1]
+        threading.Thread(target=cls.mock_gemini.serve_forever, daemon=True).start()
+
         cls.db = HistoryDB(Path(_TMP_DIR) / "test.db")
         cls.server = create_server("127.0.0.1", 0, db=cls.db)
         cls.port = cls.server.server_address[1]
@@ -91,35 +196,83 @@ class LocalDeskTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.mock_llm.shutdown()
+        cls.mock_gemini.shutdown()
 
-    def test_config_redaction(self):
-        cfg = load_config()
-        cfg["providers"]["openai"]["api_key"] = "sk-test-1234567890abcd"
-        save_config(cfg)
-        redacted = redact_config(load_config())
+    def _req(self, path: str, method: str = "GET", data: dict | None = None, headers: dict | None = None):
+        req_headers = dict(headers or {})
+        raw = None
+        if data is not None:
+            raw = json.dumps(data).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=raw,
+            headers=req_headers,
+            method=method,
+        )
+        return urllib.request.urlopen(req, timeout=10)
+
+    def test_config_redaction_persistence_and_reveal(self):
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={"providers": {"openai": {"api_key": "sk-test-1234567890abcd", "model": "gpt-4o-mini"}}},
+        ) as resp:
+            redacted = json.loads(resp.read().decode("utf-8"))
         self.assertNotIn("api_key", redacted["providers"]["openai"])
         self.assertTrue(redacted["providers"]["openai"]["has_api_key"])
         self.assertIn("...", redacted["providers"]["openai"]["api_key_masked"])
+        self.assertTrue(redacted.get("config_path"))
+
+        # Saving without api_key must preserve saved key
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={"providers": {"openai": {"model": "gpt-4.1-mini"}}},
+        ) as resp:
+            updated = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(updated["providers"]["openai"]["has_api_key"])
+        self.assertEqual(updated["providers"]["openai"]["model"], "gpt-4.1-mini")
+
+        # Reveal returns full saved key on explicit local request
+        with self._req("/api/config/reveal", method="POST", data={"provider_id": "openai"}) as resp:
+            revealed = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(revealed["api_key"], "sk-test-1234567890abcd")
+
+    def test_cross_origin_post_blocked(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req(
+                "/api/config/reveal",
+                method="POST",
+                data={"provider_id": "openai"},
+                headers={"Origin": "https://evil.example"},
+            )
+        self.assertEqual(ctx.exception.code, 403)
 
     def test_tools_read_write_list(self):
         ws = tempfile.mkdtemp(prefix="localdesk_ws_")
-        w_res = execute_tool("write_file", {"path": "hello.txt", "content": "hi linux"}, ws)
-        self.assertIn("Wrote 8 characters", w_res)
+        w_res = execute_tool("write_file", {"path": "hello.txt", "content": "hi desktop"}, ws)
+        self.assertIn("Wrote 10 characters", w_res)
         r_res = execute_tool("read_file", {"path": "hello.txt"}, ws)
-        self.assertIn("1: hi linux", r_res)
+        self.assertIn("1: hi desktop", r_res)
         l_res = execute_tool("list_dir", {}, ws)
         self.assertIn("hello.txt", l_res)
 
-    def test_http_ui_and_chat_tool_loop(self):
-        # 1. Static HTML served
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
-            html = resp.read().decode("utf-8")
+    def test_static_gzip_and_etag_304(self):
+        with self._req("/", headers={"Accept-Encoding": "gzip"}) as resp:
             self.assertEqual(resp.status, 200)
-            self.assertIn("LocalDesk AI", html)
+            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+            etag = resp.headers.get("ETag")
+            self.assertTrue(etag)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/", headers={"If-None-Match": etag})
+        self.assertEqual(ctx.exception.code, 304)
 
-        # 2. Configure custom provider pointing to mock OpenAI server
-        cfg_payload = json.dumps(
-            {
+    def test_http_ui_and_openai_tool_loop(self):
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={
                 "active_provider": "custom",
                 "providers": {
                     "custom": {
@@ -129,32 +282,64 @@ class LocalDeskTests(unittest.TestCase):
                         "offline": True,
                     }
                 },
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/api/config",
-            data=cfg_payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req) as resp:
+            },
+        ) as resp:
             self.assertEqual(resp.status, 200)
 
-        # 3. Send chat message and verify SSE stream runs system_info tool and returns final answer
+        with self._req("/api/config/test", method="POST", data={"provider_id": "custom"}) as resp:
+            test_res = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(test_res["ok"])
+
         MockOpenAIHandler.call_count = 0
-        chat_payload = json.dumps({"message": "Check my system", "enable_tools": True}).encode("utf-8")
-        chat_req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/api/chat",
-            data=chat_payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(chat_req, timeout=10) as resp:
+        with self._req("/api/chat", method="POST", data={"message": "Check my system", "enable_tools": True}) as resp:
             sse_text = resp.read().decode("utf-8")
 
         self.assertIn("event: tool_result", sse_text)
         self.assertIn("event: assistant_message", sse_text)
-        self.assertIn("Your Linux system info was checked successfully.", sse_text)
+        self.assertIn("Your system info was checked successfully.", sse_text)
+
+    def test_gemini_thought_signature_and_parallel_grouping(self):
+        MockGeminiHandler.call_count = 0
+        MockGeminiHandler.seen_payloads = []
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={
+                "active_provider": "gemini",
+                "providers": {
+                    "gemini": {
+                        "base_url": f"http://127.0.0.1:{self.gemini_port}/v1beta",
+                        "model": "gemini-2.5-flash",
+                        "api_key": "AIza-fake-key",
+                        "offline": False,
+                    }
+                },
+            },
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+
+        with self._req("/api/chat", method="POST", data={"message": "Inspect pc and dir", "enable_tools": True}) as resp:
+            sse_text = resp.read().decode("utf-8")
+
+        self.assertNotIn("event: error", sse_text)
+        self.assertIn("Gemini checked both tools with thoughtSignature preserved!", sse_text)
+        self.assertNotIn("internal thought", sse_text)
+
+    def test_clear_chat_and_clear_all(self):
+        with self._req("/api/conversations", method="POST", data={"title": "Temp"}) as resp:
+            conv = json.loads(resp.read().decode("utf-8"))
+        cid = conv["id"]
+        self.db.add_message(cid, "user", "hello")
+        self.assertEqual(len(self.db.get_messages(cid)), 1)
+
+        with self._req(f"/api/conversations/{cid}/messages", method="DELETE") as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(len(self.db.get_messages(cid)), 0)
+        self.assertEqual(self.db.get_conversation(cid)["title"], "New Chat")
+
+        with self._req("/api/conversations", method="DELETE") as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(len(self.db.list_conversations()), 0)
 
 
 if __name__ == "__main__":

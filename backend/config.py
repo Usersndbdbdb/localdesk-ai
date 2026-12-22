@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+_CONFIG_LOCK = threading.RLock()
 
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     "ollama": {
@@ -20,9 +23,9 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "offline": True,
     },
     "llamacpp": {
-        "label": "llama.cpp / LM Studio (Offline)",
+        "label": "LM Studio / llama.cpp (Offline)",
         "type": "openai",
-        "base_url": "http://127.0.0.1:8080/v1",
+        "base_url": "http://127.0.0.1:1234/v1",
         "api_key": "local",
         "model": "local-model",
         "offline": True,
@@ -70,8 +73,8 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are LocalDesk AI, a helpful, concise, and capable Linux desktop assistant. "
-    "You can chat with the user and perform real work on their Linux computer using your tools "
+    "You are LocalDesk AI, a helpful, concise, and capable desktop assistant. "
+    "You can chat with the user and perform real work on their computer using your tools "
     "(reading/writing files, listing directories, searching files, checking system info, and running shell commands). "
     "Always prefer safe, non-destructive commands and explain clearly what you did."
 )
@@ -95,9 +98,8 @@ def get_db_path() -> Path:
     return get_data_dir() / "history.db"
 
 
-def load_config() -> dict[str, Any]:
-    cfg_path = get_config_path()
-    default_cfg: dict[str, Any] = {
+def _default_config() -> dict[str, Any]:
+    return {
         "active_provider": "ollama",
         "execution_mode": "ask",  # "ask" | "auto"
         "workspace_dir": str(Path.home()),
@@ -106,54 +108,86 @@ def load_config() -> dict[str, Any]:
         "max_tokens": 2048,
         "providers": {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
     }
-    if not cfg_path.exists():
-        save_config(default_cfg)
-        return default_cfg
 
-    try:
-        with cfg_path.open("r", encoding="utf-8") as f:
-            loaded = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return default_cfg
 
-    merged = dict(default_cfg)
-    for k in ("active_provider", "execution_mode", "workspace_dir", "system_prompt", "temperature", "max_tokens"):
-        if k in loaded:
-            merged[k] = loaded[k]
+def load_config() -> dict[str, Any]:
+    with _CONFIG_LOCK:
+        cfg_path = get_config_path()
+        default_cfg = _default_config()
+        if not cfg_path.exists():
+            save_config(default_cfg)
+            return default_cfg
 
-    providers = {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()}
-    for pid, pdata in loaded.get("providers", {}).items():
-        if pid in providers and isinstance(pdata, dict):
-            providers[pid].update(pdata)
-        elif isinstance(pdata, dict):
-            providers[pid] = pdata
-    merged["providers"] = providers
-    return merged
+        try:
+            with cfg_path.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return default_cfg
+
+        if not isinstance(loaded, dict):
+            return default_cfg
+
+        merged = dict(default_cfg)
+        for k in (
+            "active_provider",
+            "execution_mode",
+            "workspace_dir",
+            "system_prompt",
+            "temperature",
+            "max_tokens",
+        ):
+            if k in loaded:
+                merged[k] = loaded[k]
+
+        providers = {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()}
+        loaded_providers = loaded.get("providers")
+        if isinstance(loaded_providers, dict):
+            for pid, pdata in loaded_providers.items():
+                if not isinstance(pdata, dict):
+                    continue
+                if pid in providers:
+                    providers[pid].update(pdata)
+                else:
+                    providers[pid] = dict(pdata)
+        merged["providers"] = providers
+        return merged
 
 
 def save_config(cfg: dict[str, Any]) -> None:
-    cfg_path = get_config_path()
-    tmp_path = cfg_path.with_suffix(".tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.chmod(tmp_path, 0o600)
-    tmp_path.replace(cfg_path)
-    try:
-        os.chmod(cfg_path, 0o600)
-    except OSError:
-        pass
+    with _CONFIG_LOCK:
+        cfg_path = get_config_path()
+        tmp_path = cfg_path.with_suffix(".tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        tmp_path.replace(cfg_path)
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+
+
+def mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "•" * max(4, len(key))
+    return f"{key[:4]}...{key[-4:]}"
 
 
 def redact_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of config with API keys masked for safe UI display."""
     safe = json.loads(json.dumps(cfg))
+    safe["config_path"] = str(get_config_path())
     for pdata in safe.get("providers", {}).values():
-        key = pdata.get("api_key", "")
+        key = str(pdata.get("api_key") or "")
         pdata["has_api_key"] = bool(key)
-        if key:
-            pdata["api_key_masked"] = (key[:4] + "..." + key[-4:]) if len(key) > 10 else "••••"
-        else:
-            pdata["api_key_masked"] = ""
+        pdata["api_key_masked"] = mask_api_key(key)
         pdata.pop("api_key", None)
     return safe
 
@@ -163,6 +197,7 @@ class HistoryDB:
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or get_db_path()
+        self._lock = threading.Lock()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -172,7 +207,11 @@ class HistoryDB:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.OperationalError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -191,20 +230,21 @@ class HistoryDB:
                     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
+                CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);
                 """
             )
 
     def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:
         cid = str(uuid.uuid4())
         now = time.time()
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (cid, title, now, now),
+                (cid, title[:120], now, now),
             )
-        return {"id": cid, "title": title, "created_at": now, "updated_at": now}
+        return {"id": cid, "title": title[:120], "created_at": now, "updated_at": now}
 
-    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_conversations(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC LIMIT ?",
@@ -221,15 +261,36 @@ class HistoryDB:
         return dict(row) if row else None
 
     def update_title(self, cid: str, title: str) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
                 (title[:120], time.time(), cid),
             )
 
-    def delete_conversation(self, cid: str) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+    def clear_conversation(self, cid: str) -> bool:
+        """Delete all messages in a conversation and reset its title."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            exists = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone()
+            if not exists:
+                return False
+            conn.execute("DELETE FROM messages WHERE conversation_id = ?", (cid,))
+            conn.execute(
+                "UPDATE conversations SET title = 'New Chat', updated_at = ? WHERE id = ?",
+                (now, cid),
+            )
+            return True
+
+    def clear_all_conversations(self) -> int:
+        """Delete all conversations and messages."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM conversations")
+            return int(cur.rowcount or 0)
+
+    def delete_conversation(self, cid: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+            return bool(cur.rowcount)
 
     def add_message(
         self,
@@ -240,7 +301,7 @@ class HistoryDB:
     ) -> int:
         now = time.time()
         meta_json = json.dumps(meta or {})
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             cur = conn.execute(
                 "INSERT INTO messages (conversation_id, role, content, meta, created_at) VALUES (?, ?, ?, ?, ?)",
                 (cid, role, content, meta_json, now),
