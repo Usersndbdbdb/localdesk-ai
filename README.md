@@ -56,4 +56,10 @@ LocalDesk AI supports **5 TTS modes** (enable **Voice** in the top bar for auto-
    - Works with a local **Kokoro-FastAPI** server (~300 MB, Apache 2.0, natural 24 kHz voices) or OpenAI's `/v1/audio/speech` endpoint.
 4. **Google Gemini 3.8 TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`)**
    - Select **Google Gemini 3.8 TTS** in Settings; it automatically reuses your saved Gemini API key.
+5. **Indus Pocket TTS (`Indus-Labs/indus-pocket-tts` — Local CPU, Hinglish/Hindi/English)**
+   - If you already have `indus-pocket-tts` downloaded, start the included wrapper using the Python environment that has `torch` and `pocket-tts`:
+     ```powershell
+     python indus_tts_server.py --model-dir "C:\path\to\indus-pocket-tts" --digits en
+     ```
+   - Then in **Settings → Voice / Text-to-Speech (TTS)**, choose **Piper HTTP Server** (`http://127.0.0.1:5000`), click **Detect Local TTS**, and click **Test Voice**.
 
