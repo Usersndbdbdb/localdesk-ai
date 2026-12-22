@@ -110,10 +110,25 @@
       </section>
 
       <form class="composer" id="chat-form">
+        <button
+          type="button"
+          id="mic-btn"
+          class="btn btn-ghost btn-icon mic-btn"
+          aria-pressed="false"
+          aria-label="Start voice input"
+          title="Speak message (Alt+M)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="12" rx="3"/>
+            <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
+            <path d="M12 18v4M8 22h8"/>
+          </svg>
+          <span id="mic-timer" class="mic-timer" hidden>0:00</span>
+        </button>
         <textarea
           id="prompt-input"
           rows="1"
-          placeholder="Ask anything or tell LocalDesk AI what work to do on your PC... (Enter to send, Shift+Enter newline)"
+          placeholder="Ask anything or click the mic to speak... (Enter to send, Shift+Enter newline)"
           aria-label="Message input"
           required
         ></textarea>
@@ -267,6 +282,73 @@
 
         <p class="hint" id="tts-hint">
           Offline Piper setup (~60 MB voice, fast on 12 GB RAM CPU): <code>./setup-tts.sh</code> (Linux) or <code>setup-tts-windows.bat</code> (Windows).
+        </p>
+      </div>
+
+      <hr class="divider">
+
+      <div class="provider-card" id="stt-editor">
+        <div class="provider-card-head">
+          <strong>Voice Input / Speech-to-Text (STT)</strong>
+          <span class="pill" id="stt-status-pill">Browser (0 MB)</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="stt-engine">STT Engine</label>
+            <select id="stt-engine" name="stt_engine">
+              <option value="browser">Browser Built-in (0 MB, Chrome/Edge/Brave)</option>
+              <option value="whisper_http">Whisper HTTP Server (Recommended Offline)</option>
+              <option value="openai_compat">whisper.cpp / OpenAI-Compatible STT</option>
+              <option value="gemini">Google Gemini 3.5 Transcribe (API Key)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="stt-language">Language (e.g. en, hi, auto)</label>
+            <input type="text" id="stt-language" name="stt_language" value="en" list="stt-lang-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
+            <datalist id="stt-lang-suggestions">
+              <option value="en"></option>
+              <option value="en-IN"></option>
+              <option value="en-US"></option>
+              <option value="hi"></option>
+              <option value="hi-IN"></option>
+              <option value="auto"></option>
+            </datalist>
+          </div>
+
+          <div class="field field-full" id="stt-base-url-field" hidden>
+            <label for="stt-base-url">STT Server Base URL</label>
+            <input type="url" id="stt-base-url" name="stt_base_url" placeholder="http://127.0.0.1:5001/v1" spellcheck="false" autocomplete="off" autocapitalize="none">
+          </div>
+
+          <div class="field field-full" id="stt-model-field" hidden>
+            <label for="stt-model">STT Model</label>
+            <input type="text" id="stt-model" name="stt_model" placeholder="base.en" list="stt-model-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
+            <datalist id="stt-model-suggestions"></datalist>
+          </div>
+
+          <div class="field field-full" id="stt-api-key-field" hidden>
+            <label for="stt-api-key">STT API Key <small id="stt-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></label>
+            <input type="password" id="stt-api-key" name="stt_api_key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
+          </div>
+
+          <div class="field field-full">
+            <div class="checkbox-row">
+              <input type="checkbox" id="stt-auto-send" name="stt_auto_send">
+              <label for="stt-auto-send">Auto-send message immediately after speaking</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="test-row">
+          <button type="button" id="detect-stt-btn" class="btn btn-ghost btn-sm">Detect Local STT</button>
+          <button type="button" id="test-stt-btn" class="btn btn-ghost btn-sm">Test STT</button>
+          <span id="test-stt-status" class="test-status" role="status"></span>
+        </div>
+
+        <p class="hint" id="stt-hint">
+          Offline faster-whisper setup (~145 MB base.en, CPU int8): <code>./setup-stt.sh</code> (Linux) or <code>.\setup-stt-windows.bat</code> (Windows PowerShell).
         </p>
       </div>
 

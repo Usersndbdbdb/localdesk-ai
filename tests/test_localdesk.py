@@ -746,6 +746,159 @@ class LocalDeskTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
             self.db.clear_tasks(include_active=True)
 
+    def test_stt_multipart_whisper_gemini_and_config_redaction(self):
+        import base64
+        from backend.stt import build_multipart_form
+        from whisper_stt_server import parse_multipart
+
+        fake_wav = b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+
+        # 1. Verify stdlib multipart encode -> whisper_stt_server.parse_multipart round-trip
+        raw_form, ctype = build_multipart_form(
+            fields={"model": "base.en", "language": "en"},
+            files=[("file", "clip.wav", "audio/wav", fake_wav)],
+        )
+        parsed_fields, parsed_file = parse_multipart(ctype, raw_form)
+        self.assertEqual(parsed_fields.get("model"), "base.en")
+        self.assertEqual(parsed_fields.get("language"), "en")
+        self.assertIsNotNone(parsed_file)
+        self.assertEqual(parsed_file[0], "clip.wav")
+        self.assertEqual(parsed_file[1], fake_wav)
+
+        seen: list[dict] = []
+
+        class MockSTTHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok", "model": "base.en"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                ct = self.headers.get("Content-Type", "")
+                seen.append({"path": self.path, "headers": dict(self.headers), "ctype": ct, "raw": raw})
+
+                if self.path.endswith("/interactions"):
+                    resp_obj = {
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": "Hello Shuma from Gemini Transcribe."}],
+                            }
+                        ]
+                    }
+                    body = json.dumps(resp_obj).encode("utf-8")
+                else:
+                    pf, pfile = parse_multipart(ct, raw)
+                    if not pfile or pfile[1] != fake_wav or pf.get("language") != "en":
+                        self.send_response(400)
+                        self.end_headers()
+                        return
+                    body = json.dumps({"text": "Hello Shuma from Whisper.", "language": "en"}).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_stt = ThreadingHTTPServer(("127.0.0.1", 0), MockSTTHandler)
+        sport = mock_stt.server_address[1]
+        threading.Thread(target=mock_stt.serve_forever, daemon=True).start()
+        try:
+            # 2. Save STT config with secret key & verify redaction
+            with self._req(
+                "/api/config",
+                method="POST",
+                data={
+                    "stt": {
+                        "engine": "whisper_http",
+                        "language": "en-IN",
+                        "auto_send": True,
+                        "base_url": f"http://127.0.0.1:{sport}/v1",
+                        "model": "base.en",
+                        "api_key": "stt-secret-9876543210",
+                    }
+                },
+            ) as resp:
+                cfg_out = json.loads(resp.read().decode("utf-8"))
+            self.assertNotIn("api_key", cfg_out["stt"])
+            self.assertTrue(cfg_out["stt"]["has_api_key"])
+            self.assertTrue(cfg_out["stt"]["auto_send"])
+
+            # 3. /api/stt/status detects mock Whisper server
+            with self._req("/api/stt/status") as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(st["whisper_http"]["online"])
+            self.assertIn("base.en", st["whisper_http"]["models"])
+
+            # 4. /api/stt/test confirms whisper_http online
+            with self._req("/api/stt/test", method="POST", data={"engine": "whisper_http", "base_url": f"http://127.0.0.1:{sport}/v1"}) as resp:
+                tst = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(tst["ok"])
+
+            # 5. /api/stt/transcribe via whisper_http sends multipart WAV + ISO-639-1 language
+            b64_wav = base64.b64encode(fake_wav).decode("ascii")
+            with self._req(
+                "/api/stt/transcribe",
+                method="POST",
+                data={"audio_base64": b64_wav, "mime_type": "audio/wav", "filename": "mic.wav"},
+            ) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(res["text"], "Hello Shuma from Whisper.")
+            self.assertEqual(seen[-1]["path"], "/v1/audio/transcriptions")
+
+            # 6. Empty audio returns 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._req("/api/stt/transcribe", method="POST", data={"audio_base64": ""})
+            self.assertEqual(ctx.exception.code, 400)
+
+            # 7. Switch to Gemini 3.5 Transcribe and verify Interactions REST payload
+            with self._req(
+                "/api/config",
+                method="POST",
+                data={
+                    "stt": {
+                        "engine": "gemini",
+                        "base_url": f"http://127.0.0.1:{sport}/v1beta",
+                        "model": "gemini-3.5-transcribe",
+                    }
+                },
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+
+            with self._req(
+                "/api/stt/transcribe",
+                method="POST",
+                data={"audio_base64": b64_wav, "mime_type": "audio/wav"},
+            ) as resp:
+                gres = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(gres["text"], "Hello Shuma from Gemini Transcribe.")
+            self.assertTrue(seen[-1]["path"].endswith("/v1beta/interactions"))
+            hdrs_lower = {k.lower(): v for k, v in seen[-1]["headers"].items()}
+            self.assertEqual(hdrs_lower.get("x-goog-api-key"), "stt-secret-9876543210")
+            gem_payload = json.loads(seen[-1]["raw"].decode("utf-8"))
+            self.assertEqual(gem_payload["model"], "gemini-3.5-transcribe")
+            self.assertEqual(gem_payload["input"][0]["type"], "audio")
+            self.assertEqual(gem_payload["input"][0]["mime_type"], "audio/wav")
+
+            # Restore default browser STT engine
+            with self._req("/api/config", method="POST", data={"stt": {"engine": "browser", "auto_send": False, "clear_api_key": True}}) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            mock_stt.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

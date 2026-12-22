@@ -29,6 +29,16 @@
     activeAudio: null,
     activeSpeakBtn: null,
     ttsStatus: null,
+    sttStatus: null,
+    isRecording: false,
+    isTranscribing: false,
+    recognition: null,
+    mediaRecorder: null,
+    mediaStream: null,
+    recordChunks: [],
+    recordTimerId: 0,
+    recordStartMs: 0,
+    dictationBaseText: "",
     tasks: [],
     tasksFilter: "active",
   };
@@ -59,6 +69,8 @@
     clearChatBtn: $("clear-chat-btn"),
     clearAllBtn: $("clear-all-btn"),
     chatForm: $("chat-form"),
+    micBtn: $("mic-btn"),
+    micTimer: $("mic-timer"),
     promptInput: $("prompt-input"),
     sendBtn: $("send-btn"),
     stopBtn: $("stop-btn"),
@@ -105,6 +117,22 @@
     testTtsBtn: $("test-tts-btn"),
     testTtsStatus: $("test-tts-status"),
     ttsHint: $("tts-hint"),
+    sttStatusPill: $("stt-status-pill"),
+    sttEngine: $("stt-engine"),
+    sttLanguage: $("stt-language"),
+    sttBaseUrlField: $("stt-base-url-field"),
+    sttBaseUrl: $("stt-base-url"),
+    sttModelField: $("stt-model-field"),
+    sttModel: $("stt-model"),
+    sttModelSuggestions: $("stt-model-suggestions"),
+    sttApiKeyField: $("stt-api-key-field"),
+    sttApiKey: $("stt-api-key"),
+    sttApiKeyStatus: $("stt-api-key-status"),
+    sttAutoSend: $("stt-auto-send"),
+    detectSttBtn: $("detect-stt-btn"),
+    testSttBtn: $("test-stt-btn"),
+    testSttStatus: $("test-stt-status"),
+    sttHint: $("stt-hint"),
     settingTemp: $("setting-temperature"),
     settingMaxTokens: $("setting-max-tokens"),
     settingMaxSteps: $("setting-max-steps"),
@@ -1258,6 +1286,479 @@
     }
   }
 
+  // Speech-to-Text (STT) recording, 16 kHz mono WAV encoding & settings helpers
+  function announceLive(message) {
+    if (!els.liveAnnouncer) return;
+    els.liveAnnouncer.textContent = "";
+    requestAnimationFrame(() => {
+      els.liveAnnouncer.textContent = message;
+    });
+  }
+
+  function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = String(totalSec % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  }
+
+  function stopRecordTimer() {
+    if (state.recordTimerId) {
+      clearInterval(state.recordTimerId);
+      state.recordTimerId = 0;
+    }
+    if (els.micTimer) {
+      els.micTimer.hidden = true;
+      els.micTimer.textContent = "0:00";
+    }
+  }
+
+  function startRecordTimer() {
+    stopRecordTimer();
+    state.recordStartMs = Date.now();
+    if (els.micTimer) {
+      els.micTimer.hidden = false;
+      els.micTimer.textContent = "0:00";
+    }
+    state.recordTimerId = setInterval(() => {
+      if (els.micTimer) {
+        els.micTimer.textContent = formatDuration(Date.now() - state.recordStartMs);
+      }
+    }, 500);
+  }
+
+  function setMicUI(mode) {
+    if (!els.micBtn) return;
+    els.micBtn.classList.toggle("recording", mode === "recording");
+    els.micBtn.classList.toggle("transcribing", mode === "transcribing");
+    els.micBtn.setAttribute("aria-pressed", String(mode === "recording"));
+    els.micBtn.disabled = mode === "transcribing";
+    if (mode === "recording") {
+      els.micBtn.setAttribute("aria-label", "Stop recording");
+      els.micBtn.title = "Stop listening and transcribe (Alt+M)";
+    } else if (mode === "transcribing") {
+      els.micBtn.setAttribute("aria-label", "Transcribing audio");
+      els.micBtn.title = "Transcribing audio...";
+    } else {
+      els.micBtn.setAttribute("aria-label", "Start voice input");
+      els.micBtn.title = "Speak message (Alt+M)";
+    }
+  }
+
+  function stopMicTracks() {
+    if (state.mediaStream) {
+      state.mediaStream.getTracks().forEach((t) => t.stop());
+      state.mediaStream = null;
+    }
+  }
+
+  function resizePromptInput() {
+    if (state.resizeRaf) return;
+    state.resizeRaf = requestAnimationFrame(() => {
+      state.resizeRaf = 0;
+      els.promptInput.style.height = "auto";
+      els.promptInput.style.height = `${Math.min(180, els.promptInput.scrollHeight)}px`;
+    });
+  }
+
+  function applyTranscript(text, { interim = false, baseText = "", isFinal = false } = {}) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    const prefix = baseText.trim();
+    els.promptInput.value = prefix ? `${prefix} ${clean}` : clean;
+    resizePromptInput();
+    if (!interim && isFinal) {
+      els.promptInput.focus();
+      if (state.config?.stt?.auto_send && !state.isSending && els.promptInput.value.trim()) {
+        els.chatForm.requestSubmit();
+      }
+    }
+  }
+
+  function encodeFloat32ToWav16(samples, sampleRate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buf);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true); // byte rate
+    view.setUint16(32, 2, true); // block align
+    view.setUint16(34, 16, true); // bits per sample
+    writeStr(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++, offset += 2) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Blob([buf], { type: "audio/wav" });
+  }
+
+  async function convertBlobToWav16k(blob) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      return { blob, mimeType: blob.type || "audio/webm", filename: "recording.webm" };
+    }
+    const ctx = new AudioCtx();
+    try {
+      const arrBuf = await blob.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrBuf);
+      const targetRate = 16000;
+      const frameCount = Math.max(1, Math.ceil(decoded.duration * targetRate));
+      const offline = new OfflineAudioContext(1, frameCount, targetRate);
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.connect(offline.destination);
+      src.start(0);
+      const rendered = await offline.startRendering();
+      const wavBlob = encodeFloat32ToWav16(rendered.getChannelData(0), targetRate);
+      return { blob: wavBlob, mimeType: "audio/wav", filename: "recording.wav" };
+    } catch {
+      const rawMime = (blob.type || "audio/webm").split(";")[0].trim();
+      const ext = rawMime.includes("ogg") ? ".ogg" : rawMime.includes("mp4") ? ".mp4" : ".webm";
+      return { blob, mimeType: rawMime, filename: `recording${ext}` };
+    } finally {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error("Could not read recorded audio."));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function startBrowserDictation() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast(
+        "Browser voice input is not supported here. Switch STT Engine to Whisper HTTP (Offline) or Gemini 3.5 Transcribe in Settings.",
+        "err",
+        5200
+      );
+      return;
+    }
+    const rec = new SpeechRec();
+    const langCfg = (state.config?.stt?.language || "en").trim();
+    rec.lang = !langCfg || langCfg.toLowerCase() === "auto" ? "en-US" : langCfg;
+    rec.interimResults = true;
+    rec.continuous = true;
+
+    let finalText = "";
+    state.dictationBaseText = els.promptInput.value;
+    state.recognition = rec;
+    state.isRecording = true;
+    setMicUI("recording");
+    startRecordTimer();
+    announceLive("Listening for voice input.");
+
+    rec.onresult = (event) => {
+      let interimText = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const chunk = event.results[i][0]?.transcript || "";
+        if (event.results[i].isFinal) {
+          finalText += (finalText ? " " : "") + chunk.trim();
+        } else {
+          interimText += chunk;
+        }
+      }
+      const combined = [finalText, interimText.trim()].filter(Boolean).join(" ");
+      applyTranscript(combined, { interim: true, baseText: state.dictationBaseText });
+    };
+
+    rec.onerror = (event) => {
+      if (event.error === "aborted" || event.error === "no-speech") return;
+      const msgMap = {
+        "not-allowed": "Microphone permission denied. Allow mic access in browser settings.",
+        "audio-capture": "No microphone found on this PC.",
+        network: "Browser speech service failed (network error). Try offline Whisper STT in Settings.",
+      };
+      showToast(msgMap[event.error] || `Voice input error: ${event.error}`, "err", 4800);
+    };
+
+    rec.onend = () => {
+      const wasRecording = state.isRecording;
+      state.isRecording = false;
+      state.recognition = null;
+      stopRecordTimer();
+      setMicUI("idle");
+      if (wasRecording && finalText.trim()) {
+        applyTranscript(finalText.trim(), { baseText: state.dictationBaseText, isFinal: true });
+        announceLive("Voice input ready.");
+      }
+    };
+
+    try {
+      rec.start();
+    } catch (err) {
+      state.isRecording = false;
+      state.recognition = null;
+      stopRecordTimer();
+      setMicUI("idle");
+      showToast(`Could not start microphone: ${err.message}`, "err");
+    }
+  }
+
+  async function startMediaRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      showToast("Microphone recording is unavailable in this browser context.", "err");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.mediaStream = stream;
+      state.recordChunks = [];
+      state.dictationBaseText = els.promptInput.value;
+
+      const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+      const preferredMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported?.(m)) || "";
+      const recorder = preferredMime ? new MediaRecorder(stream, { mimeType: preferredMime }) : new MediaRecorder(stream);
+      state.mediaRecorder = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) state.recordChunks.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        stopMicTracks();
+        stopRecordTimer();
+        state.isRecording = false;
+        state.mediaRecorder = null;
+        const rawBlob = new Blob(state.recordChunks, { type: recorder.mimeType || "audio/webm" });
+        state.recordChunks = [];
+        if (rawBlob.size < 200) {
+          setMicUI("idle");
+          showToast("Recording was too short. Try again.", "err");
+          return;
+        }
+        state.isTranscribing = true;
+        setMicUI("transcribing");
+        announceLive("Transcribing audio...");
+        try {
+          const converted = await convertBlobToWav16k(rawBlob);
+          const audioBase64 = await blobToBase64(converted.blob);
+          const res = await apiJson("/api/stt/transcribe", {
+            method: "POST",
+            body: JSON.stringify({
+              audio_base64: audioBase64,
+              mime_type: converted.mimeType,
+              filename: converted.filename,
+              language: state.config?.stt?.language || "en",
+            }),
+          });
+          const text = String(res.text || "").trim();
+          if (!text) {
+            showToast("No speech detected in that clip.", "err");
+            announceLive("No speech detected.");
+          } else {
+            applyTranscript(text, { baseText: state.dictationBaseText, isFinal: true });
+            announceLive("Transcription added to message box.");
+          }
+        } catch (err) {
+          showToast(`STT error: ${err.message}`, "err", 5200);
+          announceLive(`Speech transcription failed: ${err.message}`);
+        } finally {
+          state.isTranscribing = false;
+          setMicUI("idle");
+        }
+      };
+
+      recorder.start();
+      state.isRecording = true;
+      setMicUI("recording");
+      startRecordTimer();
+      announceLive("Recording started. Click again to stop and transcribe.");
+    } catch (err) {
+      stopMicTracks();
+      stopRecordTimer();
+      setMicUI("idle");
+      const msg =
+        err.name === "NotAllowedError"
+          ? "Microphone permission denied. Allow mic access in your browser."
+          : err.name === "NotFoundError"
+            ? "No microphone detected on this PC."
+            : `Microphone error: ${err.message}`;
+      showToast(msg, "err", 4800);
+    }
+  }
+
+  function stopVoiceInput() {
+    if (state.recognition) {
+      try {
+        state.recognition.stop();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (state.mediaRecorder && state.mediaRecorder.state !== "inactive") {
+      try {
+        state.mediaRecorder.stop();
+      } catch {
+        stopMicTracks();
+        stopRecordTimer();
+        state.isRecording = false;
+        setMicUI("idle");
+      }
+    }
+  }
+
+  function toggleVoiceInput() {
+    if (state.isTranscribing) return;
+    if (state.isRecording) {
+      stopVoiceInput();
+      return;
+    }
+    const engine = state.config?.stt?.engine || "browser";
+    if (engine === "browser") {
+      startBrowserDictation();
+    } else {
+      startMediaRecording();
+    }
+  }
+
+  function updateSttModelSuggestions(engine) {
+    const frag = document.createDocumentFragment();
+    let list = [];
+    if (engine === "whisper_http") {
+      list = state.sttStatus?.whisper_models || ["tiny.en", "base.en", "small.en", "tiny", "base", "small"];
+    } else if (engine === "openai_compat") {
+      list = ["gpt-4o-mini-transcribe", "whisper-1", "whisper-large-v3-turbo"];
+    } else if (engine === "gemini") {
+      list = state.sttStatus?.gemini_models || ["gemini-3.5-transcribe"];
+    }
+    for (const m of list) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      frag.appendChild(opt);
+    }
+    els.sttModelSuggestions.replaceChildren(frag);
+  }
+
+  function syncSttFieldsForEngine(engine, setDefaults = false) {
+    const isBrowser = engine === "browser";
+    const isWhisper = engine === "whisper_http";
+    const isOpenAiCompat = engine === "openai_compat";
+    const isGemini = engine === "gemini";
+
+    els.sttBaseUrlField.hidden = isBrowser;
+    els.sttModelField.hidden = isBrowser;
+    els.sttApiKeyField.hidden = !(isOpenAiCompat || isGemini);
+
+    const pillMap = {
+      browser: "Browser (0 MB)",
+      whisper_http: "Offline HTTP",
+      openai_compat: "OpenAI-Compat",
+      gemini: "Cloud API",
+    };
+    els.sttStatusPill.textContent = pillMap[engine] || engine;
+
+    if (setDefaults) {
+      if (isWhisper) {
+        els.sttBaseUrl.value = "http://127.0.0.1:5001/v1";
+        els.sttModel.value = "base.en";
+      } else if (isOpenAiCompat) {
+        els.sttBaseUrl.value = "http://127.0.0.1:8080/v1";
+        els.sttModel.value = "whisper-1";
+      } else if (isGemini) {
+        els.sttBaseUrl.value = "https://generativelanguage.googleapis.com/v1beta";
+        els.sttModel.value = "gemini-3.5-transcribe";
+      }
+    }
+
+    const hintMap = {
+      browser: "Zero download — uses built-in Web Speech API (Chrome/Edge/Brave). On Firefox/Linux, pick Whisper HTTP or Gemini.",
+      whisper_http: "Recommended offline (~145 MB base.en, CPU int8, Silero VAD): run ./setup-stt.sh (Linux) or .\\setup-stt-windows.bat (Windows), then start with --start.",
+      openai_compat: "Works with whisper.cpp server, Groq, or OpenAI /v1/audio/transcriptions (reuses saved OpenAI key for api.openai.com).",
+      gemini: "Uses Gemini 3.5 Transcribe and automatically reuses your saved Gemini API key.",
+    };
+    els.sttHint.textContent = hintMap[engine] || "";
+    updateSttModelSuggestions(engine);
+  }
+
+  function populateSttEditor() {
+    const stt = state.config?.stt || { engine: "browser", language: "en", auto_send: false };
+    els.sttEngine.value = stt.engine || "browser";
+    els.sttLanguage.value = stt.language || "en";
+    els.sttBaseUrl.value = stt.base_url || "http://127.0.0.1:5001/v1";
+    els.sttModel.value = stt.model || "base.en";
+    els.sttAutoSend.checked = Boolean(stt.auto_send);
+    els.sttApiKey.value = "";
+    els.sttApiKeyStatus.textContent = stt.has_api_key
+      ? `(Saved: ${stt.api_key_masked})`
+      : "(optional — reuses saved Gemini/OpenAI key)";
+    els.testSttStatus.textContent = "";
+    els.testSttStatus.className = "test-status";
+    syncSttFieldsForEngine(els.sttEngine.value, false);
+  }
+
+  async function detectLocalStt() {
+    els.testSttStatus.textContent = "Checking local STT...";
+    els.testSttStatus.className = "test-status";
+    try {
+      const data = await apiJson("/api/stt/status");
+      state.sttStatus = data;
+      const parts = [
+        `Whisper venv: ${data.stt_venv?.installed ? "installed" : "not found"}`,
+        `Whisper HTTP (:5001): ${data.whisper_http?.online ? "online" : "offline"}`,
+        `Compat (:8080): ${data.openai_compat?.online ? "online" : "offline"}`,
+      ];
+      els.testSttStatus.textContent = parts.join(" · ");
+      const anyUp = data.stt_venv?.installed || data.whisper_http?.online || data.openai_compat?.online;
+      els.testSttStatus.className = `test-status ${anyUp ? "ok" : ""}`;
+      updateSttModelSuggestions(els.sttEngine.value);
+    } catch (err) {
+      els.testSttStatus.textContent = err.message;
+      els.testSttStatus.className = "test-status err";
+    }
+  }
+
+  async function testSttSettings() {
+    els.testSttBtn.disabled = true;
+    els.testSttStatus.textContent = "Testing STT...";
+    els.testSttStatus.className = "test-status";
+    try {
+      const payload = {
+        engine: els.sttEngine.value,
+        language: els.sttLanguage.value.trim(),
+        base_url: els.sttBaseUrl.value.trim(),
+        model: els.sttModel.value.trim(),
+      };
+      const typedKey = els.sttApiKey.value.trim();
+      if (typedKey) payload.api_key = typedKey;
+      const res = await apiJson("/api/stt/test", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      els.testSttStatus.textContent = res.message || (res.ok ? "Ready!" : "Not ready.");
+      els.testSttStatus.className = `test-status ${res.ok ? "ok" : "err"}`;
+    } catch (err) {
+      els.testSttStatus.textContent = err.message;
+      els.testSttStatus.className = "test-status err";
+    } finally {
+      els.testSttBtn.disabled = false;
+    }
+  }
+
   // Persistent Tasks panel helpers
   const ACTIVE_TASK_STATUSES = new Set(["waiting_approval", "in_progress", "blocked", "pending", "partial"]);
   const DONE_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
@@ -1424,6 +1925,7 @@
       : "";
     populateProviderEditor(currentEditorPid);
     populateTtsEditor();
+    populateSttEditor();
     els.settingsDialog.showModal();
   }
 
@@ -1600,6 +2102,16 @@
     const newTtsKey = els.ttsApiKey.value.trim();
     if (newTtsKey) ttsPayload.api_key = newTtsKey;
 
+    const sttPayload = {
+      engine: els.sttEngine.value,
+      language: els.sttLanguage.value.trim() || "en",
+      auto_send: Boolean(els.sttAutoSend.checked),
+      base_url: els.sttBaseUrl.value.trim(),
+      model: els.sttModel.value.trim(),
+    };
+    const newSttKey = els.sttApiKey.value.trim();
+    if (newSttKey) sttPayload.api_key = newSttKey;
+
     const payload = {
       active_provider: currentEditorPid,
       execution_mode: els.executionMode.value,
@@ -1610,6 +2122,7 @@
       system_prompt: els.settingSysPrompt.value,
       providers: {},
       tts: ttsPayload,
+      stt: sttPayload,
     };
     for (const [pid, draft] of Object.entries(state.draftProviders)) {
       payload.providers[pid] = { ...draft };
@@ -1623,12 +2136,19 @@
       state.revealedKeyFor = null;
       updateProviderBadge();
       els.settingsDialog.close();
-      showToast("Settings, API keys & TTS saved.");
+      showToast("Settings, API keys, TTS & STT saved.");
     } catch (err) {
       els.testConnStatus.textContent = `Save failed: ${err.message}`;
       els.testConnStatus.className = "test-status err";
     }
   });
+
+  els.micBtn.addEventListener("click", toggleVoiceInput);
+  els.sttEngine.addEventListener("change", (e) => {
+    syncSttFieldsForEngine(e.target.value, true);
+  });
+  els.detectSttBtn.addEventListener("click", detectLocalStt);
+  els.testSttBtn.addEventListener("click", testSttSettings);
 
   els.tasksToggleBtn.addEventListener("click", () => {
     setTasksPanelOpen(els.tasksPanel.hidden);
@@ -1680,6 +2200,7 @@
 
   els.chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (state.isRecording) stopVoiceInput();
     const text = els.promptInput.value.trim();
     if (!text) return;
     els.promptInput.value = "";
@@ -1688,26 +2209,22 @@
   });
 
   els.promptInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       els.chatForm.requestSubmit();
     }
   });
 
   // Coalesced textarea auto-resize (prevents layout thrashing)
-  els.promptInput.addEventListener("input", () => {
-    if (state.resizeRaf) return;
-    state.resizeRaf = requestAnimationFrame(() => {
-      state.resizeRaf = 0;
-      els.promptInput.style.height = "auto";
-      els.promptInput.style.height = `${Math.min(180, els.promptInput.scrollHeight)}px`;
-    });
-  });
+  els.promptInput.addEventListener("input", resizePromptInput);
 
   document.addEventListener("keydown", (e) => {
     if (e.altKey && e.key.toLowerCase() === "n") {
       e.preventDefault();
       createNewChat();
+    } else if (e.altKey && e.key.toLowerCase() === "m") {
+      e.preventDefault();
+      toggleVoiceInput();
     }
   });
 

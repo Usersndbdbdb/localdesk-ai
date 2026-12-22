@@ -1375,4 +1375,65 @@ dialog::backdrop {
   margin-top: 6px;
 }
 
+/* Voice Input / Microphone Button */
+.mic-btn {
+  min-inline-size: 38px;
+  min-block-size: 38px;
+  gap: 5px;
+  flex: none;
+}
 
+.mic-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mic-btn.recording {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-bg);
+  animation: micPulse 1.2s ease-in-out infinite;
+}
+
+.mic-btn.transcribing {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mic-timer {
+  font-size: 0.74rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes micPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  min-block-size: 32px;
+}
+
+.checkbox-row input[type="checkbox"] {
+  margin: 0;
+  inline-size: 16px;
+  block-size: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mic-btn.recording {
+    animation: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .mic-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}

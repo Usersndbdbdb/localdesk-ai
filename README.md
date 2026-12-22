@@ -64,3 +64,28 @@ LocalDesk AI supports **5 TTS modes** (enable **Voice** in the top bar for auto-
      ```
    - Then in **Settings → Voice / Text-to-Speech (TTS)**, choose **Piper HTTP Server** (`http://127.0.0.1:5000`), click **Detect Local TTS**, and click **Test Voice**.
 
+## Voice Input / Speech-to-Text (STT) Setup
+
+Click the **microphone button** next to the message box (or press `Alt+M`) to talk to LocalDesk AI / Shuma. LocalDesk AI encodes microphone audio to **16 kHz mono WAV** directly in the browser (no `ffmpeg` required on Windows or Linux) and supports **4 STT modes**:
+
+1. **Browser Built-in (Default — 0 MB, Chrome/Edge/Brave)**
+   - Works instantly with zero install. On Firefox/Linux (where Web Speech API isn't built in), use **Whisper HTTP Server** or **Gemini 3.5 Transcribe**.
+2. **Whisper HTTP Server — `faster-whisper` (Recommended Offline — ~145 MB `base.en`, CPU int8 + Silero VAD)**
+   - Runs on `http://127.0.0.1:5001` (separate from TTS on port `5000`).
+   - **Linux:**
+     ```bash
+     ./setup-stt.sh                # installs faster-whisper in .stt-venv + base.en (~145 MB)
+     ./setup-stt.sh small          # optional: multilingual/Hindi model (~460 MB)
+     ./setup-stt.sh --start        # starts Whisper STT server on http://127.0.0.1:5001
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     .\setup-stt-windows.bat
+     .\setup-stt-windows.bat --start
+     ```
+   - Open **Settings → Voice Input / Speech-to-Text (STT)**, choose **Whisper HTTP Server (Recommended Offline)**, and click **Test STT**.
+3. **`whisper.cpp` / OpenAI-Compatible STT (`/v1/audio/transcriptions`)**
+   - Works with a local `whisper.cpp` server, Groq (`whisper-large-v3-turbo`), or OpenAI (`gpt-4o-mini-transcribe` / `whisper-1`, reuses your saved OpenAI key for `api.openai.com`).
+4. **Google Gemini 3.5 Transcribe (`gemini-3.5-transcribe`)**
+   - Select **Google Gemini 3.5 Transcribe** in Settings; it automatically reuses your saved Gemini API key.
+

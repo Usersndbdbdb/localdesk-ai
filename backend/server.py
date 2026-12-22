@@ -18,6 +18,7 @@ from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
 from backend.providers import list_ollama_models, test_provider_connection
 from backend.tools import execute_tool
+from backend.stt import STTError, detect_local_stt, test_stt_connection, transcribe_audio
 from backend.tts import TTSError, detect_local_tts, synthesize_speech
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -90,11 +91,11 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, max_bytes: int = 2_000_000) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return {}
-        if length > 2_000_000:
+        if length > max_bytes:
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
@@ -182,6 +183,20 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(200, detect_local_tts(piper_url=piper_url, kokoro_url=kokoro_url))
             return
 
+        if path == "/api/stt/status":
+            cfg = load_config()
+            stt_cfg = cfg.get("stt") or {}
+            engine = stt_cfg.get("engine")
+            base_url = stt_cfg.get("base_url") or ""
+            whisper_url = base_url if engine == "whisper_http" and base_url else "http://127.0.0.1:5001/v1"
+            compat_url = (
+                base_url
+                if engine == "openai_compat" and base_url and "api.openai.com" not in base_url
+                else "http://127.0.0.1:8080/v1"
+            )
+            self._send_json(200, detect_local_stt(whisper_url=whisper_url, compat_url=compat_url))
+            return
+
         if path == "/api/conversations":
             self._send_json(200, {"conversations": self.db.list_conversations()})
             return
@@ -209,7 +224,8 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
-        body = self._read_json_body()
+        body_limit = 24_000_000 if path == "/api/stt/transcribe" else 2_000_000
+        body = self._read_json_body(max_bytes=body_limit)
 
         if path == "/api/config":
             cfg = load_config()
@@ -263,6 +279,19 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                 elif isinstance(t_in.get("api_key"), str) and t_in["api_key"].strip():
                     t_cfg["api_key"] = t_in["api_key"].strip()
 
+            if isinstance(body.get("stt"), dict):
+                s_in = body["stt"]
+                s_cfg = cfg.setdefault("stt", {})
+                for field in ("engine", "language", "base_url", "model"):
+                    if field in s_in and isinstance(s_in[field], str):
+                        s_cfg[field] = s_in[field].strip()
+                if "auto_send" in s_in:
+                    s_cfg["auto_send"] = bool(s_in["auto_send"])
+                if s_in.get("clear_api_key"):
+                    s_cfg["api_key"] = ""
+                elif isinstance(s_in.get("api_key"), str) and s_in["api_key"].strip():
+                    s_cfg["api_key"] = s_in["api_key"].strip()
+
             save_config(cfg)
             self._send_json(200, redact_config(cfg))
             return
@@ -299,6 +328,50 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, audio, ctype)
             except TTSError as exc:
                 self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/stt/transcribe":
+            import base64 as _b64
+
+            cfg = load_config()
+            stt_cfg = dict(cfg.get("stt") or {})
+            audio_b64 = str(body.get("audio_base64") or "").strip()
+            if not audio_b64:
+                self._send_json(400, {"error": "No audio data received."})
+                return
+            if "," in audio_b64 and audio_b64.startswith("data:"):
+                audio_b64 = audio_b64.split(",", 1)[1]
+            try:
+                audio_bytes = _b64.b64decode(audio_b64, validate=False)
+            except Exception:
+                self._send_json(400, {"error": "Invalid base64 audio payload."})
+                return
+            mime_type = str(body.get("mime_type") or "audio/wav")
+            filename = str(body.get("filename") or "") or None
+            language = body.get("language") if isinstance(body.get("language"), str) else None
+            try:
+                result = transcribe_audio(
+                    stt_cfg,
+                    cfg,
+                    audio_bytes,
+                    mime_type=mime_type,
+                    filename=filename,
+                    language_override=language,
+                )
+                self._send_json(200, result)
+            except STTError as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/stt/test":
+            cfg = load_config()
+            stt_cfg = dict(cfg.get("stt") or {})
+            for field in ("engine", "language", "base_url", "model"):
+                if field in body and isinstance(body[field], str):
+                    stt_cfg[field] = body[field].strip()
+            if isinstance(body.get("api_key"), str) and body["api_key"].strip():
+                stt_cfg["api_key"] = body["api_key"].strip()
+            self._send_json(200, test_stt_connection(stt_cfg, cfg))
             return
 
         if path == "/api/config/reveal":

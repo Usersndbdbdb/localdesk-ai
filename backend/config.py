@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from backend.stt import DEFAULT_STT_CONFIG
 from backend.tts import DEFAULT_TTS_CONFIG
 
 _CONFIG_LOCK = threading.RLock()
@@ -111,6 +112,7 @@ def _default_config() -> dict[str, Any]:
         "max_steps": 8,
         "providers": {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
         "tts": dict(DEFAULT_TTS_CONFIG),
+        "stt": dict(DEFAULT_STT_CONFIG),
     }
 
 
@@ -160,6 +162,11 @@ def load_config() -> dict[str, Any]:
         if isinstance(loaded.get("tts"), dict):
             tts_cfg.update(loaded["tts"])
         merged["tts"] = tts_cfg
+
+        stt_cfg = dict(DEFAULT_STT_CONFIG)
+        if isinstance(loaded.get("stt"), dict):
+            stt_cfg.update(loaded["stt"])
+        merged["stt"] = stt_cfg
         return merged
 
 
@@ -205,6 +212,12 @@ def redact_config(cfg: dict[str, Any]) -> dict[str, Any]:
         tts_data["has_api_key"] = bool(tkey)
         tts_data["api_key_masked"] = mask_api_key(tkey)
         tts_data.pop("api_key", None)
+    stt_data = safe.get("stt")
+    if isinstance(stt_data, dict):
+        skey = str(stt_data.get("api_key") or "")
+        stt_data["has_api_key"] = bool(skey)
+        stt_data["api_key_masked"] = mask_api_key(skey)
+        stt_data.pop("api_key", None)
     return safe
 
 
