@@ -26,6 +26,9 @@
     scrollRaf: 0,
     resizeRaf: 0,
     searchTimer: 0,
+    activeAudio: null,
+    activeSpeakBtn: null,
+    ttsStatus: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -44,6 +47,7 @@
     providerBadge: $("provider-badge"),
     ramPill: $("ram-pill"),
     toolsToggle: $("tools-toggle"),
+    autoSpeakToggle: $("auto-speak-toggle"),
     clearChatBtn: $("clear-chat-btn"),
     clearAllBtn: $("clear-all-btn"),
     chatForm: $("chat-form"),
@@ -76,6 +80,23 @@
     ollamaBox: $("ollama-models-box"),
     ollamaList: $("ollama-models-list"),
     refreshOllamaBtn: $("refresh-ollama-btn"),
+    ttsStatusPill: $("tts-status-pill"),
+    ttsEngine: $("tts-engine"),
+    ttsSpeed: $("tts-speed"),
+    ttsSpeedVal: $("tts-speed-val"),
+    ttsVoice: $("tts-voice"),
+    ttsVoiceSuggestions: $("tts-voice-suggestions"),
+    ttsBaseUrlField: $("tts-base-url-field"),
+    ttsBaseUrl: $("tts-base-url"),
+    ttsModelField: $("tts-model-field"),
+    ttsModel: $("tts-model"),
+    ttsApiKeyField: $("tts-api-key-field"),
+    ttsApiKey: $("tts-api-key"),
+    ttsApiKeyStatus: $("tts-api-key-status"),
+    detectTtsBtn: $("detect-tts-btn"),
+    testTtsBtn: $("test-tts-btn"),
+    testTtsStatus: $("test-tts-status"),
+    ttsHint: $("tts-hint"),
     settingTemp: $("setting-temperature"),
     settingMaxTokens: $("setting-max-tokens"),
     settingSysPrompt: $("setting-system-prompt"),
@@ -470,7 +491,22 @@
     } else {
       bodyEl.appendChild(renderMarkdown(content));
       if (!isError && content) {
-        head.appendChild(createCopyControl(bodyId, "Copy reply"));
+        const actions = document.createElement("div");
+        actions.className = "msg-actions";
+        const speakBtn = document.createElement("button");
+        speakBtn.type = "button";
+        speakBtn.className = "speak-btn";
+        speakBtn.textContent = "Speak";
+        speakBtn.setAttribute("aria-label", "Read reply aloud");
+        speakBtn.addEventListener("click", () => {
+          if (state.activeSpeakBtn === speakBtn) {
+            stopSpeaking();
+          } else {
+            speakText(content, speakBtn);
+          }
+        });
+        actions.append(speakBtn, createCopyControl(bodyId, "Copy reply"));
+        head.appendChild(actions);
       }
     }
 
@@ -557,6 +593,9 @@
     els.providerBadge.classList.toggle("offline", isOffline);
     els.providerBadge.classList.toggle("missing-key", missingKey);
     if (els.emptyKeyHint) els.emptyKeyHint.hidden = !missingKey;
+    if (els.autoSpeakToggle && state.config.tts) {
+      els.autoSpeakToggle.checked = Boolean(state.config.tts.auto_speak);
+    }
   }
 
   async function loadHealth() {
@@ -847,9 +886,13 @@
             scrollToBottom();
           } else if (evType === "assistant_message") {
             thinkingCard.card.remove();
-            appendMessage("assistant", payload.content || "", {
+            const replyText = payload.content || "";
+            const card = appendMessage("assistant", replyText, {
               meta: { model: state.config?.providers?.[state.config.active_provider]?.model || "" },
             });
+            if (els.autoSpeakToggle?.checked && replyText) {
+              speakText(replyText, card.querySelector(".speak-btn"));
+            }
           } else if (evType === "error") {
             thinkingCard.card.remove();
             appendMessage("assistant", payload.message || "Unknown error", { isError: true });
@@ -986,6 +1029,224 @@
 
   let currentEditorPid = null;
 
+  // Text-to-Speech (TTS) playback & settings helpers
+  function stripMarkdownForSpeech(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```/g, " Code block omitted. ")
+      .replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:)[^)]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, " link ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*\n]+)\*/g, "$1")
+      .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+      .replace(/^\s*>\s?/gm, "")
+      .replace(/^\s*[-*]\s+/gm, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 4000);
+  }
+
+  function stopSpeaking() {
+    if (state.activeAudio) {
+      try {
+        state.activeAudio.pause();
+        state.activeAudio.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      state.activeAudio = null;
+    }
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (state.activeSpeakBtn) {
+      state.activeSpeakBtn.textContent = "Speak";
+      state.activeSpeakBtn.classList.remove("speaking");
+      state.activeSpeakBtn = null;
+    }
+  }
+
+  function speakWithBrowser(text, voiceName, speed, btn) {
+    if (!("speechSynthesis" in window)) {
+      showToast("Browser speech synthesis is not supported.", "err");
+      return;
+    }
+    const clean = stripMarkdownForSpeech(text);
+    if (!clean) return;
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.rate = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
+    if (voiceName) {
+      const voices = window.speechSynthesis.getVoices();
+      const match = voices.find((v) => v.name === voiceName);
+      if (match) utter.voice = match;
+    }
+    if (btn) {
+      btn.textContent = "Stop";
+      btn.classList.add("speaking");
+      state.activeSpeakBtn = btn;
+    }
+    utter.onend = () => {
+      if (state.activeSpeakBtn === btn) stopSpeaking();
+    };
+    utter.onerror = () => {
+      if (state.activeSpeakBtn === btn) stopSpeaking();
+    };
+    window.speechSynthesis.speak(utter);
+  }
+
+  async function playAudioBlob(blob, btn) {
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    state.activeAudio = audio;
+    if (btn) {
+      btn.textContent = "Stop";
+      btn.classList.add("speaking");
+      state.activeSpeakBtn = btn;
+    }
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      if (state.activeAudio === audio) stopSpeaking();
+    };
+    audio.onended = cleanup;
+    audio.onerror = cleanup;
+    await audio.play();
+  }
+
+  async function speakText(text, btn = null) {
+    stopSpeaking();
+    const tts = state.config?.tts || { engine: "browser", speed: 1.0, voice: "" };
+    if (tts.engine === "browser") {
+      speakWithBrowser(text, tts.voice, tts.speed, btn);
+      return;
+    }
+    if (btn) {
+      btn.textContent = "Loading…";
+      btn.classList.add("speaking");
+      state.activeSpeakBtn = btn;
+    }
+    try {
+      const res = await fetch("/api/tts/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice: tts.voice || "", speed: tts.speed || 1.0 }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      await playAudioBlob(blob, btn);
+    } catch (err) {
+      stopSpeaking();
+      showToast(`TTS error: ${err.message}`, "err");
+    }
+  }
+
+  function updateTtsVoiceSuggestions(engine) {
+    const frag = document.createDocumentFragment();
+    let list = [];
+    if (engine === "browser" && "speechSynthesis" in window) {
+      list = window.speechSynthesis.getVoices().map((v) => v.name);
+    } else if (engine === "piper_http") {
+      list = state.ttsStatus?.piper_http?.voices || ["en_US-lessac-medium", "hi_IN-pratham-medium"];
+    } else if (engine === "piper_cli") {
+      list = ["en_US-lessac-medium", "en_GB-alan-medium", "hi_IN-pratham-medium"];
+    } else if (engine === "openai_compat") {
+      list = state.ttsStatus?.kokoro_http?.voices || ["af_heart", "af_bella", "am_adam", "alloy", "nova"];
+    } else if (engine === "gemini") {
+      list = state.ttsStatus?.gemini_voices || ["Kore", "Puck", "Aoede", "Charon", "Fenrir", "Leda", "Zephyr"];
+    }
+    for (const v of list.slice(0, 60)) {
+      const opt = document.createElement("option");
+      opt.value = v;
+      frag.appendChild(opt);
+    }
+    els.ttsVoiceSuggestions.replaceChildren(frag);
+  }
+
+  function syncTtsFieldsForEngine(engine, setDefaults = false) {
+    const isBrowser = engine === "browser";
+    const isPiperHttp = engine === "piper_http";
+    const isPiperCli = engine === "piper_cli";
+    const isOpenAiCompat = engine === "openai_compat";
+    const isGemini = engine === "gemini";
+
+    els.ttsBaseUrlField.hidden = isBrowser || isPiperCli;
+    els.ttsModelField.hidden = isBrowser || isPiperHttp;
+    els.ttsApiKeyField.hidden = !(isOpenAiCompat || isGemini);
+
+    const pillMap = {
+      browser: "Browser (0 MB)",
+      piper_http: "Offline HTTP",
+      piper_cli: "Offline CLI",
+      openai_compat: "OpenAI-Compat",
+      gemini: "Cloud API",
+    };
+    els.ttsStatusPill.textContent = pillMap[engine] || engine;
+
+    if (setDefaults) {
+      if (isPiperHttp) {
+        els.ttsBaseUrl.value = "http://127.0.0.1:5000";
+        els.ttsModel.value = "en_US-lessac-medium";
+      } else if (isPiperCli) {
+        els.ttsModel.value = "en_US-lessac-medium";
+      } else if (isOpenAiCompat) {
+        els.ttsBaseUrl.value = "http://127.0.0.1:8880/v1";
+        els.ttsModel.value = "kokoro";
+      } else if (isGemini) {
+        els.ttsBaseUrl.value = "https://generativelanguage.googleapis.com/v1beta";
+        els.ttsModel.value = "gemini-3.8-flash-lite-tts";
+      }
+    }
+
+    const hintMap = {
+      browser: "Zero download — uses your OS/browser built-in voices completely offline.",
+      piper_http: "Recommended offline (~60 MB voice, fast CPU): run ./setup-tts.sh (Linux) or setup-tts-windows.bat (Windows), then start with --start.",
+      piper_cli: "Runs Piper directly per reply without keeping a server running (slightly slower startup per message).",
+      openai_compat: "Works offline with Kokoro-82M (Kokoro-FastAPI on http://127.0.0.1:8880/v1) or cloud OpenAI (https://api.openai.com/v1).",
+      gemini: "Uses Gemini 3.8 Flash-Lite TTS and automatically reuses your saved Gemini API key.",
+    };
+    els.ttsHint.textContent = hintMap[engine] || "";
+    updateTtsVoiceSuggestions(engine);
+  }
+
+  function populateTtsEditor() {
+    const tts = state.config?.tts || { engine: "browser", speed: 1.0, voice: "" };
+    els.ttsEngine.value = tts.engine || "browser";
+    els.ttsSpeed.value = tts.speed ?? 1.0;
+    els.ttsSpeedVal.textContent = `${Number(tts.speed ?? 1.0).toFixed(2).replace(/\.00$/, ".0")}×`;
+    els.ttsVoice.value = tts.voice || "";
+    els.ttsBaseUrl.value = tts.base_url || "http://127.0.0.1:5000";
+    els.ttsModel.value = tts.model || "en_US-lessac-medium";
+    els.ttsApiKey.value = "";
+    els.ttsApiKeyStatus.textContent = tts.has_api_key
+      ? `(Saved: ${tts.api_key_masked})`
+      : "(optional — reuses saved Gemini/OpenAI key)";
+    els.testTtsStatus.textContent = "";
+    els.testTtsStatus.className = "test-status";
+    syncTtsFieldsForEngine(els.ttsEngine.value, false);
+  }
+
+  async function detectLocalTts() {
+    els.testTtsStatus.textContent = "Checking local TTS...";
+    els.testTtsStatus.className = "test-status";
+    try {
+      const data = await apiJson("/api/tts/status");
+      state.ttsStatus = data;
+      const parts = [];
+      parts.push(`Piper CLI: ${data.piper_cli?.installed ? "installed" : "not found"}`);
+      parts.push(`Piper HTTP (:5000): ${data.piper_http?.online ? "online" : "offline"}`);
+      parts.push(`Kokoro (:8880): ${data.kokoro_http?.online ? "online" : "offline"}`);
+      els.testTtsStatus.textContent = parts.join(" · ");
+      const anyUp = data.piper_cli?.installed || data.piper_http?.online || data.kokoro_http?.online;
+      els.testTtsStatus.className = `test-status ${anyUp ? "ok" : ""}`;
+      updateTtsVoiceSuggestions(els.ttsEngine.value);
+    } catch (err) {
+      els.testTtsStatus.textContent = err.message;
+      els.testTtsStatus.className = "test-status err";
+    }
+  }
+
   async function openSettings() {
     try {
       state.config = await apiJson("/api/config");
@@ -1010,6 +1271,7 @@
       ? `Settings & API keys saved locally in: ${state.config.config_path}`
       : "";
     populateProviderEditor(currentEditorPid);
+    populateTtsEditor();
     els.settingsDialog.showModal();
   }
 
@@ -1103,9 +1365,89 @@
   els.closeSettingsBtn.addEventListener("click", () => els.settingsDialog.close());
   els.cancelSettingsBtn.addEventListener("click", () => els.settingsDialog.close());
 
+  els.ttsEngine.addEventListener("change", (e) => {
+    syncTtsFieldsForEngine(e.target.value, true);
+  });
+
+  els.ttsSpeed.addEventListener("input", () => {
+    els.ttsSpeedVal.textContent = `${Number(els.ttsSpeed.value).toFixed(2).replace(/\.00$/, ".0")}×`;
+  });
+
+  els.detectTtsBtn.addEventListener("click", detectLocalTts);
+
+  els.testTtsBtn.addEventListener("click", async () => {
+    stopSpeaking();
+    const engine = els.ttsEngine.value;
+    const speed = Number(els.ttsSpeed.value || 1.0);
+    const voice = els.ttsVoice.value.trim();
+    const sample = "Hello from LocalDesk AI! Your voice model is ready.";
+    if (engine === "browser") {
+      els.testTtsStatus.textContent = "Playing browser voice...";
+      els.testTtsStatus.className = "test-status ok";
+      speakWithBrowser(sample, voice, speed, null);
+      return;
+    }
+    els.testTtsBtn.disabled = true;
+    els.testTtsStatus.textContent = "Generating audio...";
+    els.testTtsStatus.className = "test-status";
+    try {
+      const payload = {
+        engine,
+        voice,
+        speed,
+        base_url: els.ttsBaseUrl.value.trim(),
+        model: els.ttsModel.value.trim(),
+        text: sample,
+      };
+      const typedKey = els.ttsApiKey.value.trim();
+      if (typedKey) payload.api_key = typedKey;
+      const res = await fetch("/api/tts/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      els.testTtsStatus.textContent = "Playing test audio...";
+      els.testTtsStatus.className = "test-status ok";
+      await playAudioBlob(blob, null);
+    } catch (err) {
+      els.testTtsStatus.textContent = err.message;
+      els.testTtsStatus.className = "test-status err";
+    } finally {
+      els.testTtsBtn.disabled = false;
+    }
+  });
+
+  els.autoSpeakToggle.addEventListener("change", async () => {
+    try {
+      state.config = await apiJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ tts: { auto_speak: els.autoSpeakToggle.checked } }),
+      });
+      showToast(els.autoSpeakToggle.checked ? "Auto-Speak enabled." : "Auto-Speak turned off.");
+    } catch (err) {
+      showToast(`Could not save Voice toggle: ${err.message}`, "err");
+    }
+  });
+
   els.settingsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     captureCurrentDraft(currentEditorPid);
+    const ttsPayload = {
+      engine: els.ttsEngine.value,
+      auto_speak: Boolean(els.autoSpeakToggle?.checked),
+      speed: Number(els.ttsSpeed.value || 1.0),
+      voice: els.ttsVoice.value.trim(),
+      base_url: els.ttsBaseUrl.value.trim(),
+      model: els.ttsModel.value.trim(),
+    };
+    const newTtsKey = els.ttsApiKey.value.trim();
+    if (newTtsKey) ttsPayload.api_key = newTtsKey;
+
     const payload = {
       active_provider: currentEditorPid,
       execution_mode: els.executionMode.value,
@@ -1114,6 +1456,7 @@
       max_tokens: Number(els.settingMaxTokens.value || 2048),
       system_prompt: els.settingSysPrompt.value,
       providers: {},
+      tts: ttsPayload,
     };
     for (const [pid, draft] of Object.entries(state.draftProviders)) {
       payload.providers[pid] = { ...draft };
@@ -1127,7 +1470,7 @@
       state.revealedKeyFor = null;
       updateProviderBadge();
       els.settingsDialog.close();
-      showToast("Settings & API keys saved.");
+      showToast("Settings, API keys & TTS saved.");
     } catch (err) {
       els.testConnStatus.textContent = `Save failed: ${err.message}`;
       els.testConnStatus.className = "test-status err";

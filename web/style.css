@@ -1148,3 +1148,43 @@ dialog::backdrop {
     flex-wrap: wrap;
   }
 }
+
+.msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.speak-btn {
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.74rem;
+}
+
+.speak-btn:hover {
+  border-color: var(--accent);
+}
+
+.speak-btn.speaking {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+#tts-speed {
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+

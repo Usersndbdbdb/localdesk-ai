@@ -31,3 +31,29 @@ Install [Ollama](https://ollama.com):
 - **Best for Coding & Doing Work (~4.7 GB RAM)**: `ollama pull qwen2.5-coder:7b`
 
 Open **Settings & API Keys** to switch providers, paste API keys (saved locally in `~/.local/share/localdesk-ai/config.json` with `0600` permissions on Linux/macOS), click **Show** to inspect a saved key, or click **Test Connection**.
+
+## Voice / Text-to-Speech (TTS) Setup
+
+LocalDesk AI supports **5 TTS modes** (enable **Voice** in the top bar for auto-speak, or click **Speak** on any reply):
+
+1. **Browser Built-in (Default — 0 MB, Instant Offline)**
+   - Works immediately with zero installation on Linux & Windows.
+2. **Piper TTS (Recommended Offline Neural — ~60 MB voice, ~100–300 MB RAM, fast CPU)**
+   - Supports 40+ languages including English & Hindi.
+   - **Linux:**
+     ```bash
+     ./setup-tts.sh                     # installs Piper in .tts-venv + en_US-lessac-medium
+     ./setup-tts.sh hi_IN-pratham-medium # optional: download a Hindi voice
+     ./setup-tts.sh --start             # starts Piper HTTP server on http://127.0.0.1:5000
+     ```
+   - **Windows:**
+     ```cmd
+     setup-tts-windows.bat
+     setup-tts-windows.bat --start
+     ```
+   - Then open **Settings → Voice / Text-to-Speech (TTS)**, choose **Piper HTTP Server (Recommended Offline)**, and click **Test Voice**. (Or pick **Piper CLI** if you prefer not to keep the server running.)
+3. **Kokoro-82M / OpenAI-Compatible TTS (`http://127.0.0.1:8880/v1`)**
+   - Works with a local **Kokoro-FastAPI** server (~300 MB, Apache 2.0, natural 24 kHz voices) or OpenAI's `/v1/audio/speech` endpoint.
+4. **Google Gemini 3.8 TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`)**
+   - Select **Google Gemini 3.8 TTS** in Settings; it automatically reuses your saved Gemini API key.
+

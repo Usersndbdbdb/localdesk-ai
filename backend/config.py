@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from backend.tts import DEFAULT_TTS_CONFIG
+
 _CONFIG_LOCK = threading.RLock()
 
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -107,6 +109,7 @@ def _default_config() -> dict[str, Any]:
         "temperature": 0.3,
         "max_tokens": 2048,
         "providers": {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
+        "tts": dict(DEFAULT_TTS_CONFIG),
     }
 
 
@@ -150,6 +153,11 @@ def load_config() -> dict[str, Any]:
                 else:
                     providers[pid] = dict(pdata)
         merged["providers"] = providers
+
+        tts_cfg = dict(DEFAULT_TTS_CONFIG)
+        if isinstance(loaded.get("tts"), dict):
+            tts_cfg.update(loaded["tts"])
+        merged["tts"] = tts_cfg
         return merged
 
 
@@ -189,6 +197,12 @@ def redact_config(cfg: dict[str, Any]) -> dict[str, Any]:
         pdata["has_api_key"] = bool(key)
         pdata["api_key_masked"] = mask_api_key(key)
         pdata.pop("api_key", None)
+    tts_data = safe.get("tts")
+    if isinstance(tts_data, dict):
+        tkey = str(tts_data.get("api_key") or "")
+        tts_data["has_api_key"] = bool(tkey)
+        tts_data["api_key_masked"] = mask_api_key(tkey)
+        tts_data.pop("api_key", None)
     return safe
 
 

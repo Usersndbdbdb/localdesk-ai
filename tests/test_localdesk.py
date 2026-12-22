@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from backend.config import HistoryDB, load_config, redact_config, save_config
 from backend.server import create_server
 from backend.tools import execute_tool
+from backend.tts import strip_markdown_for_speech
 
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
@@ -340,6 +341,142 @@ class LocalDeskTests(unittest.TestCase):
         with self._req("/api/conversations", method="DELETE") as resp:
             self.assertEqual(resp.status, 200)
         self.assertEqual(len(self.db.list_conversations()), 0)
+
+    def test_tts_strip_markdown(self):
+        cleaned = strip_markdown_for_speech("## Hello **world**!\n```py\nprint(1)\n```\nCheck [docs](https://example.com).")
+        self.assertIn("Hello world!", cleaned)
+        self.assertNotIn("print(1)", cleaned)
+        self.assertNotIn("https://example.com", cleaned)
+        self.assertIn("docs", cleaned)
+
+    def test_tts_piper_gemini_and_config_redaction(self):
+        import base64
+
+        fake_wav = b"RIFF$\x00\x00\x00WAVEfmt "
+        seen: list[dict] = []
+
+        class MockTTSHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/voices":
+                    body = json.dumps({"en_US-lessac-medium": {}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen.append({"path": self.path, "headers": dict(self.headers), "payload": payload})
+                if self.path.endswith("/interactions"):
+                    resp_obj = {
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {
+                                        "type": "audio",
+                                        "mime_type": "audio/wav",
+                                        "data": base64.b64encode(fake_wav).decode("ascii"),
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                    body = json.dumps(resp_obj).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                # Piper HTTP & OpenAI-compat /audio/speech return audio/wav bytes
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(fake_wav)))
+                self.end_headers()
+                self.wfile.write(fake_wav)
+
+        mock_tts = ThreadingHTTPServer(("127.0.0.1", 0), MockTTSHandler)
+        tport = mock_tts.server_address[1]
+        threading.Thread(target=mock_tts.serve_forever, daemon=True).start()
+        try:
+            # 1. Save TTS config with secret key and verify redaction
+            with self._req(
+                "/api/config",
+                method="POST",
+                data={
+                    "tts": {
+                        "engine": "piper_http",
+                        "auto_speak": True,
+                        "speed": 1.25,
+                        "voice": "en_US-lessac-medium",
+                        "base_url": f"http://127.0.0.1:{tport}",
+                        "api_key": "tts-secret-1234567890",
+                    }
+                },
+            ) as resp:
+                cfg_out = json.loads(resp.read().decode("utf-8"))
+            self.assertNotIn("api_key", cfg_out["tts"])
+            self.assertTrue(cfg_out["tts"]["has_api_key"])
+            self.assertTrue(cfg_out["tts"]["auto_speak"])
+
+            # 2. Check /api/tts/status detects mock Piper HTTP server
+            with self._req("/api/tts/status") as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(st["piper_http"]["online"])
+            self.assertIn("en_US-lessac-medium", st["piper_http"]["voices"])
+
+            # 3. Synthesize via Piper HTTP
+            with self._req("/api/tts/speak", method="POST", data={"text": "Hello **offline**"}) as resp:
+                audio = resp.read()
+                self.assertEqual(audio, fake_wav)
+                self.assertEqual(resp.headers.get("Content-Type"), "audio/wav")
+            self.assertEqual(seen[-1]["payload"]["text"], "Hello offline")
+            self.assertAlmostEqual(seen[-1]["payload"]["length_scale"], 0.8, places=2)
+
+            # 4. Test Gemini 3.8 TTS Interactions payload & WAV decode
+            with self._req(
+                "/api/tts/test",
+                method="POST",
+                data={
+                    "engine": "gemini",
+                    "base_url": f"http://127.0.0.1:{tport}/v1beta",
+                    "model": "gemini-3.8-flash-lite-tts",
+                    "voice": "Kore",
+                    "text": "Hi Gemini",
+                },
+            ) as resp:
+                self.assertEqual(resp.read(), fake_wav)
+            self.assertTrue(seen[-1]["path"].endswith("/v1beta/interactions"))
+            hdrs_lower = {k.lower(): v for k, v in seen[-1]["headers"].items()}
+            self.assertEqual(hdrs_lower.get("x-goog-api-key"), "tts-secret-1234567890")
+            self.assertEqual(seen[-1]["payload"]["generation_config"]["speech_config"], [{"voice": "Kore"}])
+
+            # 5. Test OpenAI-compatible TTS (/audio/speech)
+            with self._req(
+                "/api/tts/test",
+                method="POST",
+                data={
+                    "engine": "openai_compat",
+                    "base_url": f"http://127.0.0.1:{tport}/v1",
+                    "model": "kokoro",
+                    "voice": "af_heart",
+                    "text": "Hi Kokoro",
+                },
+            ) as resp:
+                self.assertEqual(resp.read(), fake_wav)
+            self.assertEqual(seen[-1]["path"], "/v1/audio/speech")
+            self.assertEqual(seen[-1]["payload"]["voice"], "af_heart")
+        finally:
+            mock_tts.shutdown()
 
 
 if __name__ == "__main__":

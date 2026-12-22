@@ -18,6 +18,7 @@ from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
 from backend.providers import list_ollama_models, test_provider_connection
 from backend.tools import execute_tool
+from backend.tts import TTSError, detect_local_tts, synthesize_speech
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -79,6 +80,15 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_bytes(self, status: int, data: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -162,6 +172,16 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(200, list_ollama_models(ollama_url))
             return
 
+        if path == "/api/tts/status":
+            cfg = load_config()
+            tts_cfg = cfg.get("tts") or {}
+            engine = tts_cfg.get("engine")
+            base_url = tts_cfg.get("base_url") or ""
+            piper_url = base_url if engine == "piper_http" and base_url else "http://127.0.0.1:5000"
+            kokoro_url = base_url if engine == "openai_compat" and base_url else "http://127.0.0.1:8880/v1"
+            self._send_json(200, detect_local_tts(piper_url=piper_url, kokoro_url=kokoro_url))
+            return
+
         if path == "/api/conversations":
             self._send_json(200, {"conversations": self.db.list_conversations()})
             return
@@ -214,8 +234,60 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                     elif isinstance(pdata.get("api_key"), str) and pdata["api_key"].strip():
                         target["api_key"] = pdata["api_key"].strip()
 
+            if isinstance(body.get("tts"), dict):
+                t_in = body["tts"]
+                t_cfg = cfg.setdefault("tts", {})
+                for field in ("engine", "voice", "base_url", "model"):
+                    if field in t_in and isinstance(t_in[field], str):
+                        t_cfg[field] = t_in[field].strip()
+                if "auto_speak" in t_in:
+                    t_cfg["auto_speak"] = bool(t_in["auto_speak"])
+                if "speed" in t_in:
+                    try:
+                        t_cfg["speed"] = max(0.5, min(2.0, float(t_in["speed"])))
+                    except (TypeError, ValueError):
+                        pass
+                if t_in.get("clear_api_key"):
+                    t_cfg["api_key"] = ""
+                elif isinstance(t_in.get("api_key"), str) and t_in["api_key"].strip():
+                    t_cfg["api_key"] = t_in["api_key"].strip()
+
             save_config(cfg)
             self._send_json(200, redact_config(cfg))
+            return
+
+        if path == "/api/tts/speak":
+            cfg = load_config()
+            tts_cfg = dict(cfg.get("tts") or {})
+            text = str(body.get("text") or "").strip()
+            voice = body.get("voice") if isinstance(body.get("voice"), str) else None
+            speed = body.get("speed")
+            try:
+                audio, ctype = synthesize_speech(tts_cfg, cfg, text, voice_override=voice, speed_override=speed)
+                self._send_bytes(200, audio, ctype)
+            except TTSError as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/tts/test":
+            cfg = load_config()
+            tts_cfg = dict(cfg.get("tts") or {})
+            for field in ("engine", "voice", "base_url", "model"):
+                if field in body and isinstance(body[field], str):
+                    tts_cfg[field] = body[field].strip()
+            if "speed" in body:
+                try:
+                    tts_cfg["speed"] = max(0.5, min(2.0, float(body["speed"])))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(body.get("api_key"), str) and body["api_key"].strip():
+                tts_cfg["api_key"] = body["api_key"].strip()
+            sample = str(body.get("text") or "Hello from LocalDesk AI! Your voice model is ready.")
+            try:
+                audio, ctype = synthesize_speech(tts_cfg, cfg, sample)
+                self._send_bytes(200, audio, ctype)
+            except TTSError as exc:
+                self._send_json(400, {"error": str(exc)})
             return
 
         if path == "/api/config/reveal":

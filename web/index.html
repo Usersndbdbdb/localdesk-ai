@@ -66,6 +66,10 @@
             <input type="checkbox" id="tools-toggle" checked>
             <span>Tools</span>
           </label>
+          <label class="toggle-chip" title="Automatically read assistant replies aloud">
+            <input type="checkbox" id="auto-speak-toggle">
+            <span>Voice</span>
+          </label>
           <button type="button" id="clear-chat-btn" class="btn btn-ghost btn-sm" title="Clear messages in this chat">
             Clear Chat
           </button>
@@ -188,6 +192,64 @@
             Tip for 12 GB RAM PC: <code>ollama pull qwen2.5:3b</code> (~2 GB), <code>ollama pull llama3.2:3b</code> (~2 GB), or <code>ollama pull qwen2.5-coder:7b</code> (~4.7 GB).
           </p>
         </div>
+      </div>
+
+      <hr class="divider">
+
+      <div class="provider-card" id="tts-editor">
+        <div class="provider-card-head">
+          <strong>Voice / Text-to-Speech (TTS)</strong>
+          <span class="pill" id="tts-status-pill">Browser Built-in</span>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>TTS Engine</span>
+            <select id="tts-engine">
+              <option value="browser">Browser Built-in (0 MB, Instant Offline)</option>
+              <option value="piper_http">Piper HTTP Server (Recommended Offline)</option>
+              <option value="piper_cli">Piper CLI (Offline, No Server)</option>
+              <option value="openai_compat">Kokoro / OpenAI-Compatible TTS</option>
+              <option value="gemini">Google Gemini 3.8 TTS (API Key)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Speed: <strong id="tts-speed-val">1.0×</strong></span>
+            <input type="range" id="tts-speed" min="0.7" max="1.5" step="0.05" value="1.0">
+          </label>
+
+          <label class="field field-full">
+            <span>Voice Name</span>
+            <input type="text" id="tts-voice" placeholder="Leave blank for default voice" list="tts-voice-suggestions" spellcheck="false" autocomplete="off">
+            <datalist id="tts-voice-suggestions"></datalist>
+          </label>
+
+          <label class="field field-full" id="tts-base-url-field" hidden>
+            <span>TTS Server Base URL</span>
+            <input type="url" id="tts-base-url" placeholder="http://127.0.0.1:5000" spellcheck="false" autocomplete="off">
+          </label>
+
+          <label class="field field-full" id="tts-model-field" hidden>
+            <span>TTS Model</span>
+            <input type="text" id="tts-model" placeholder="en_US-lessac-medium" spellcheck="false" autocomplete="off">
+          </label>
+
+          <label class="field field-full" id="tts-api-key-field" hidden>
+            <span>TTS API Key <small id="tts-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></span>
+            <input type="password" id="tts-api-key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
+          </label>
+        </div>
+
+        <div class="test-row">
+          <button type="button" id="detect-tts-btn" class="btn btn-ghost btn-sm">Detect Local TTS</button>
+          <button type="button" id="test-tts-btn" class="btn btn-ghost btn-sm">Test Voice</button>
+          <span id="test-tts-status" class="test-status" role="status"></span>
+        </div>
+
+        <p class="hint" id="tts-hint">
+          Offline Piper setup (~60 MB voice, fast on 12 GB RAM CPU): <code>./setup-tts.sh</code> (Linux) or <code>setup-tts-windows.bat</code> (Windows).
+        </p>
       </div>
 
       <details class="advanced-box">
