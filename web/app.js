@@ -26,6 +26,22 @@
     recordTimerId: 0,
     recordStartMs: 0,
     dictationBaseText: "",
+    voiceTurnText: "",
+    voiceContinueRounds: 0,
+    voiceForceSend: false,
+    voiceCancelled: false,
+    voiceContinuationMode: false,
+    voiceNoSpeechTimer: 0,
+    voiceGraceTimer: 0,
+    voiceGraceDeadline: 0,
+    vadAudioCtx: null,
+    vadTimerId: 0,
+    vadNoiseFloor: 0.01,
+    vadHeardSpeech: false,
+    vadSpeechStartMs: 0,
+    vadLastSpeechMs: 0,
+    browserSilenceTimer: 0,
+    isScanningScreen: false,
     tasks: [],
     tasksFilter: "active",
   };
@@ -55,7 +71,13 @@
     clearDoneTasksBtn: $("clear-done-tasks-btn"),
     clearChatBtn: $("clear-chat-btn"),
     clearAllBtn: $("clear-all-btn"),
+    voiceStatusBar: $("voice-status-bar"),
+    voiceLevelFill: $("voice-level-fill"),
+    voiceStatusText: $("voice-status-text"),
+    voiceSendNowBtn: $("voice-send-now-btn"),
+    voiceCancelBtn: $("voice-cancel-btn"),
     chatForm: $("chat-form"),
+    scanScreenBtn: $("scan-screen-btn"),
     micBtn: $("mic-btn"),
     micTimer: $("mic-timer"),
     promptInput: $("prompt-input"),
@@ -1047,15 +1069,35 @@
     }, 500);
   }
 
+  function setVoiceBar(mode, text, { showSendNow = false } = {}) {
+    if (!els.voiceStatusBar) return;
+    if (!mode || mode === "idle") {
+      els.voiceStatusBar.hidden = true;
+      els.voiceStatusBar.classList.remove("recording", "waiting", "transcribing");
+      if (els.voiceLevelFill) els.voiceLevelFill.style.width = "0%";
+      return;
+    }
+    els.voiceStatusBar.hidden = false;
+    els.voiceStatusBar.classList.toggle("recording", mode === "recording");
+    els.voiceStatusBar.classList.toggle("waiting", mode === "waiting");
+    els.voiceStatusBar.classList.toggle("transcribing", mode === "transcribing");
+    if (els.voiceStatusText) els.voiceStatusText.textContent = text;
+    if (els.voiceSendNowBtn) els.voiceSendNowBtn.hidden = !showSendNow;
+  }
+
   function setMicUI(mode) {
     if (!els.micBtn) return;
     els.micBtn.classList.toggle("recording", mode === "recording");
+    els.micBtn.classList.toggle("waiting", mode === "waiting");
     els.micBtn.classList.toggle("transcribing", mode === "transcribing");
-    els.micBtn.setAttribute("aria-pressed", String(mode === "recording"));
+    els.micBtn.setAttribute("aria-pressed", String(mode === "recording" || mode === "waiting"));
     els.micBtn.disabled = mode === "transcribing";
     if (mode === "recording") {
       els.micBtn.setAttribute("aria-label", "Stop recording");
       els.micBtn.title = "Stop listening and transcribe (Alt+M)";
+    } else if (mode === "waiting") {
+      els.micBtn.setAttribute("aria-label", "Stop waiting and send");
+      els.micBtn.title = "Listening for more — click to finish (Alt+M)";
     } else if (mode === "transcribing") {
       els.micBtn.setAttribute("aria-label", "Transcribing audio");
       els.micBtn.title = "Transcribing audio...";
@@ -1065,11 +1107,95 @@
     }
   }
 
+  function clearVoiceTimers() {
+    if (state.voiceNoSpeechTimer) {
+      clearTimeout(state.voiceNoSpeechTimer);
+      state.voiceNoSpeechTimer = 0;
+    }
+    if (state.voiceGraceTimer) {
+      clearTimeout(state.voiceGraceTimer);
+      state.voiceGraceTimer = 0;
+    }
+    if (state.browserSilenceTimer) {
+      clearTimeout(state.browserSilenceTimer);
+      state.browserSilenceTimer = 0;
+    }
+  }
+
+  function stopVadMonitor() {
+    if (state.vadTimerId) {
+      clearInterval(state.vadTimerId);
+      state.vadTimerId = 0;
+    }
+    if (state.vadAudioCtx) {
+      const ctx = state.vadAudioCtx;
+      state.vadAudioCtx = null;
+      ctx.close?.().catch(() => {});
+    }
+    if (els.voiceLevelFill) els.voiceLevelFill.style.width = "0%";
+  }
+
   function stopMicTracks() {
+    stopVadMonitor();
     if (state.mediaStream) {
       state.mediaStream.getTracks().forEach((t) => t.stop());
       state.mediaStream = null;
     }
+  }
+
+  function resetVoiceTurn() {
+    clearVoiceTimers();
+    state.voiceTurnText = "";
+    state.voiceContinueRounds = 0;
+    state.voiceForceSend = false;
+    state.voiceCancelled = false;
+    state.voiceContinuationMode = false;
+    state.voiceGraceDeadline = 0;
+    state.vadHeardSpeech = false;
+    state.vadSpeechStartMs = 0;
+    state.vadLastSpeechMs = 0;
+  }
+
+  function isClientIncompleteUtterance(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return false;
+    if (/(?:\.\.\.|…|[,;:\-—–])$/.test(raw)) return true;
+    const hadQOrExcl = /[?!]$/.test(raw);
+    const norm = raw.replace(/[.!?\s]+$/g, "").replace(/\s+/g, " ").toLowerCase().trim();
+    if (!norm) return false;
+    const fillers = new Set([
+      "um", "uh", "er", "ah", "hmm", "hm", "erm", "uhh", "umm",
+      "wait", "hold on", "just a second", "one second", "one moment",
+      "let me think", "hey shuma", "ok shuma", "okay shuma", "shuma",
+      "actually", "well", "so",
+    ]);
+    if (fillers.has(norm)) return true;
+    const words = norm.match(/[a-z0-9']+/g) || [];
+    if (!words.length) return false;
+    if (hadQOrExcl && words.length >= 2) return false;
+    const completePhrasals = new Set([
+      "log in", "sign in", "zoom in", "check in", "turn on", "switch on", "power on",
+    ]);
+    if (words.length >= 2 && completePhrasals.has(`${words[words.length - 2]} ${words[words.length - 1]}`)) {
+      return false;
+    }
+    const phrases = [
+      "can you", "could you", "would you", "will you", "i want to", "i need to",
+      "help me", "tell me", "show me", "open the", "check the", "hold on",
+      "wait a", "just a", "for example", "such as", "instead of", "kind of",
+      "sort of", "going to", "trying to", "want to", "need to", "have to",
+    ];
+    if (phrases.some((p) => norm.endsWith(p))) return true;
+    const trailing = new Set([
+      "and", "but", "or", "nor", "so", "because", "if", "unless", "although", "though",
+      "while", "when", "whenever", "where", "whereas", "since", "until", "before", "after",
+      "that", "which", "who", "whom", "whose", "whether", "to", "for", "of", "with",
+      "without", "about", "into", "from", "by", "between", "through", "during", "toward",
+      "towards", "against", "among", "around", "the", "a", "an", "my", "your", "his", "her",
+      "our", "their", "this", "these", "those", "called", "named", "like", "such", "than",
+      "um", "uh", "er", "ah", "hmm", "hm", "erm", "uhh", "umm", "in", "on", "at",
+    ]);
+    return trailing.has(words[words.length - 1]);
   }
 
   function resizePromptInput() {
@@ -1079,6 +1205,63 @@
       els.promptInput.style.height = "auto";
       els.promptInput.style.height = `${Math.min(180, els.promptInput.scrollHeight)}px`;
     });
+  }
+
+  function getSttSettings() {
+    const s = state.config?.stt || {};
+    const silenceMs = Math.max(600, Math.min(5000, Number(s.silence_ms) || 1500));
+    return {
+      engine: s.engine || "browser",
+      language: s.language || "en",
+      autoSend: Boolean(s.auto_send),
+      vadAutoStop: s.vad_auto_stop !== false,
+      silenceMs,
+      smartContinue: s.smart_continue !== false,
+      continueWaitMs: Math.min(6000, Math.max(2800, silenceMs + 1800)),
+    };
+  }
+
+  function renderDraftTranscript(combined) {
+    const prefix = state.dictationBaseText.trim();
+    const clean = String(combined || "").trim();
+    if (!clean) {
+      els.promptInput.value = state.dictationBaseText;
+    } else {
+      els.promptInput.value = prefix ? `${prefix} ${clean}` : clean;
+    }
+    resizePromptInput();
+  }
+
+  function finalizeVoiceTurn(forceSend = false) {
+    const cancelled = state.voiceCancelled;
+    const text = state.voiceTurnText.trim();
+    const autoSend = getSttSettings().autoSend;
+    const baseText = state.dictationBaseText;
+
+    clearVoiceTimers();
+    stopRecordTimer();
+    setVoiceBar("idle");
+    setMicUI("idle");
+    resetVoiceTurn();
+
+    if (cancelled) {
+      els.promptInput.value = baseText;
+      resizePromptInput();
+      announceLive("Voice input cancelled.");
+      return;
+    }
+
+    if (text) {
+      const prefix = baseText.trim();
+      els.promptInput.value = prefix ? `${prefix} ${text}` : text;
+      resizePromptInput();
+      els.promptInput.focus();
+      if ((forceSend || autoSend) && !state.isSending && els.promptInput.value.trim()) {
+        els.chatForm.requestSubmit();
+      } else {
+        announceLive("Voice input ready.");
+      }
+    }
   }
 
   function applyTranscript(text, { interim = false, baseText = "", isFinal = false } = {}) {
@@ -1167,7 +1350,93 @@
     });
   }
 
-  function startBrowserDictation() {
+  function startVadMonitor(stream, { isContinuation, silenceMs, continueWaitMs, onAutoStop, onGraceTimeout }) {
+    stopVadMonitor();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    try {
+      const ctx = new AudioCtx();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+      state.vadAudioCtx = ctx;
+      state.vadNoiseFloor = 0.008;
+      state.vadHeardSpeech = false;
+      state.vadSpeechStartMs = 0;
+      state.vadLastSpeechMs = 0;
+      const startMs = Date.now();
+      state.voiceGraceDeadline = isContinuation ? startMs + continueWaitMs : 0;
+      let fired = false;
+
+      state.vadTimerId = setInterval(() => {
+        if (fired || !state.isRecording) return;
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const now = Date.now();
+        if (els.voiceLevelFill) {
+          els.voiceLevelFill.style.width = `${Math.min(100, Math.round(rms * 520))}%`;
+        }
+
+        // Adapt ambient noise floor during quiet periods
+        if (!state.vadHeardSpeech && now - startMs < 450) {
+          state.vadNoiseFloor = Math.min(0.035, state.vadNoiseFloor * 0.8 + rms * 0.2);
+        }
+        const threshold = Math.max(0.018, state.vadNoiseFloor * 2.6);
+
+        if (rms > threshold) {
+          if (!state.vadHeardSpeech) {
+            state.vadHeardSpeech = true;
+            state.vadSpeechStartMs = now;
+            setMicUI("recording");
+          }
+          state.vadLastSpeechMs = now;
+          setVoiceBar("recording", isContinuation ? "Continuing…" : "Speaking…", {
+            showSendNow: Boolean(state.voiceTurnText || state.vadHeardSpeech),
+          });
+        } else if (state.vadHeardSpeech) {
+          const spokenMs = state.vadLastSpeechMs - state.vadSpeechStartMs;
+          const silentMs = now - state.vadLastSpeechMs;
+          if (spokenMs >= 180) {
+            const rem = Math.max(0, (silenceMs - silentMs) / 1000);
+            setVoiceBar("waiting", `Pause detected — checking in ${rem.toFixed(1)}s…`, {
+              showSendNow: true,
+            });
+            if (silentMs >= silenceMs) {
+              fired = true;
+              onAutoStop();
+            }
+          } else if (silentMs > 900) {
+            // Brief click/cough burst, keep listening cleanly
+            state.vadHeardSpeech = false;
+          }
+        } else if (isContinuation) {
+          const rem = Math.max(0, (state.voiceGraceDeadline - now) / 1000);
+          setVoiceBar("waiting", `Sounds unfinished — keep speaking (${rem.toFixed(1)}s)…`, {
+            showSendNow: Boolean(state.voiceTurnText),
+          });
+          if (now >= state.voiceGraceDeadline) {
+            fired = true;
+            onGraceTimeout();
+          }
+        } else if (now - startMs > 15000) {
+          fired = true;
+          onGraceTimeout();
+        }
+      }, 80);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function startBrowserDictation({ isContinuation = false } = {}) {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       showToast(
@@ -1177,32 +1446,66 @@
       );
       return;
     }
+    stopSpeaking();
+    const stt = getSttSettings();
+    if (!isContinuation) {
+      resetVoiceTurn();
+      state.dictationBaseText = els.promptInput.value;
+    }
+    state.voiceContinuationMode = isContinuation;
+
     const rec = new SpeechRec();
-    const langCfg = (state.config?.stt?.language || "en").trim();
+    const langCfg = stt.language.trim();
     rec.lang = !langCfg || langCfg.toLowerCase() === "auto" ? "en-US" : langCfg;
     rec.interimResults = true;
     rec.continuous = true;
 
-    let finalText = "";
-    state.dictationBaseText = els.promptInput.value;
+    let sessionFinal = "";
+    let latestCombined = "";
     state.recognition = rec;
     state.isRecording = true;
-    setMicUI("recording");
-    startRecordTimer();
-    announceLive("Listening for voice input.");
+    setMicUI(isContinuation ? "waiting" : "recording");
+    if (!isContinuation) startRecordTimer();
+    setVoiceBar(
+      isContinuation ? "waiting" : "recording",
+      isContinuation ? "Sounds unfinished — keep speaking…" : "Listening…",
+      { showSendNow: Boolean(state.voiceTurnText) }
+    );
+    announceLive(isContinuation ? "Waiting for more speech." : "Listening for voice input.");
+
+    const scheduleSilenceDecision = () => {
+      if (!stt.vadAutoStop || !state.isRecording) return;
+      clearTimeout(state.browserSilenceTimer);
+      const previewText = [state.voiceTurnText, latestCombined].filter(Boolean).join(" ").trim();
+      const incomplete = stt.smartContinue && isClientIncompleteUtterance(previewText) && state.voiceContinueRounds < 2;
+      const waitMs = incomplete ? stt.continueWaitMs : stt.silenceMs;
+      setVoiceBar(
+        incomplete ? "waiting" : "recording",
+        incomplete
+          ? `Sounds unfinished — waiting ${(waitMs / 1000).toFixed(1)}s for more…`
+          : `Pause detected — finishing in ${(waitMs / 1000).toFixed(1)}s…`,
+        { showSendNow: Boolean(previewText) }
+      );
+      state.browserSilenceTimer = setTimeout(() => {
+        if (!state.isRecording) return;
+        if (incomplete) state.voiceContinueRounds += 1;
+        stopVoiceInput();
+      }, waitMs);
+    };
 
     rec.onresult = (event) => {
       let interimText = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const chunk = event.results[i][0]?.transcript || "";
         if (event.results[i].isFinal) {
-          finalText += (finalText ? " " : "") + chunk.trim();
+          sessionFinal += (sessionFinal ? " " : "") + chunk.trim();
         } else {
           interimText += chunk;
         }
       }
-      const combined = [finalText, interimText.trim()].filter(Boolean).join(" ");
-      applyTranscript(combined, { interim: true, baseText: state.dictationBaseText });
+      latestCombined = [sessionFinal, interimText.trim()].filter(Boolean).join(" ");
+      renderDraftTranscript([state.voiceTurnText, latestCombined].filter(Boolean).join(" "));
+      if (latestCombined) scheduleSilenceDecision();
     };
 
     rec.onerror = (event) => {
@@ -1216,15 +1519,36 @@
     };
 
     rec.onend = () => {
+      clearTimeout(state.browserSilenceTimer);
       const wasRecording = state.isRecording;
       state.isRecording = false;
       state.recognition = null;
-      stopRecordTimer();
-      setMicUI("idle");
-      if (wasRecording && finalText.trim()) {
-        applyTranscript(finalText.trim(), { baseText: state.dictationBaseText, isFinal: true });
-        announceLive("Voice input ready.");
+
+      if (state.voiceCancelled) {
+        finalizeVoiceTurn(false);
+        return;
       }
+
+      const chunk = (sessionFinal || latestCombined).trim();
+      if (chunk) {
+        state.voiceTurnText = [state.voiceTurnText, chunk].filter(Boolean).join(" ").trim();
+        renderDraftTranscript(state.voiceTurnText);
+      }
+
+      if (
+        wasRecording &&
+        !state.voiceForceSend &&
+        stt.smartContinue &&
+        stt.vadAutoStop &&
+        state.voiceTurnText &&
+        !chunk &&
+        isContinuation
+      ) {
+        finalizeVoiceTurn(false);
+        return;
+      }
+
+      finalizeVoiceTurn(state.voiceForceSend);
     };
 
     try {
@@ -1232,27 +1556,34 @@
     } catch (err) {
       state.isRecording = false;
       state.recognition = null;
-      stopRecordTimer();
-      setMicUI("idle");
+      finalizeVoiceTurn(false);
       showToast(`Could not start microphone: ${err.message}`, "err");
     }
   }
 
-  async function startMediaRecording() {
+  async function startMediaRecording({ isContinuation = false } = {}) {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       showToast("Microphone recording is unavailable in this browser context.", "err");
       return;
     }
+    stopSpeaking();
+    const stt = getSttSettings();
+    if (!isContinuation) {
+      resetVoiceTurn();
+      state.dictationBaseText = els.promptInput.value;
+    }
+    state.voiceContinuationMode = isContinuation;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       state.mediaStream = stream;
       state.recordChunks = [];
-      state.dictationBaseText = els.promptInput.value;
 
       const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
       const preferredMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported?.(m)) || "";
       const recorder = preferredMime ? new MediaRecorder(stream, { mimeType: preferredMime }) : new MediaRecorder(stream);
       state.mediaRecorder = recorder;
+      let graceExpired = false;
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) state.recordChunks.push(ev.data);
@@ -1260,19 +1591,48 @@
 
       recorder.onstop = async () => {
         stopMicTracks();
-        stopRecordTimer();
         state.isRecording = false;
         state.mediaRecorder = null;
         const rawBlob = new Blob(state.recordChunks, { type: recorder.mimeType || "audio/webm" });
         state.recordChunks = [];
-        if (rawBlob.size < 200) {
-          setMicUI("idle");
-          showToast("Recording was too short. Try again.", "err");
+
+        if (state.voiceCancelled) {
+          finalizeVoiceTurn(false);
           return;
         }
+        if (graceExpired || (isContinuation && state.voiceForceSend && !state.vadHeardSpeech)) {
+          finalizeVoiceTurn(state.voiceForceSend);
+          return;
+        }
+        if (stt.vadAutoStop && !state.vadHeardSpeech && !state.voiceForceSend && rawBlob.size < 25000) {
+          if (state.voiceTurnText) {
+            finalizeVoiceTurn(false);
+          } else {
+            stopRecordTimer();
+            setVoiceBar("idle");
+            setMicUI("idle");
+            resetVoiceTurn();
+          }
+          return;
+        }
+        if (rawBlob.size < 200) {
+          if (state.voiceTurnText) {
+            finalizeVoiceTurn(false);
+          } else {
+            stopRecordTimer();
+            setVoiceBar("idle");
+            setMicUI("idle");
+            resetVoiceTurn();
+            showToast("Recording was too short. Try again.", "err");
+          }
+          return;
+        }
+
         state.isTranscribing = true;
         setMicUI("transcribing");
+        setVoiceBar("transcribing", "Transcribing…", { showSendNow: false });
         announceLive("Transcribing audio...");
+        let continueListening = false;
         try {
           const converted = await convertBlobToWav16k(rawBlob);
           const audioBase64 = await blobToBase64(converted.blob);
@@ -1282,35 +1642,104 @@
               audio_base64: audioBase64,
               mime_type: converted.mimeType,
               filename: converted.filename,
-              language: state.config?.stt?.language || "en",
+              language: stt.language,
             }),
           });
+          if (state.voiceCancelled) {
+            finalizeVoiceTurn(false);
+            return;
+          }
           const text = String(res.text || "").trim();
-          if (!text) {
+          if (text) {
+            state.voiceTurnText = [state.voiceTurnText, text].filter(Boolean).join(" ").trim();
+            renderDraftTranscript(state.voiceTurnText);
+          } else if (!state.voiceTurnText) {
             showToast("No speech detected in that clip.", "err");
             announceLive("No speech detected.");
+            stopRecordTimer();
+            setVoiceBar("idle");
+            setMicUI("idle");
+            resetVoiceTurn();
+            return;
+          }
+
+          const isIncomplete =
+            typeof res.incomplete === "boolean"
+              ? res.incomplete
+              : isClientIncompleteUtterance(state.voiceTurnText);
+          const shouldContinue =
+            !state.voiceForceSend &&
+            stt.smartContinue &&
+            stt.vadAutoStop &&
+            Boolean(text) &&
+            isIncomplete &&
+            state.voiceContinueRounds < 2;
+
+          if (shouldContinue) {
+            state.voiceContinueRounds += 1;
+            continueListening = true;
           } else {
-            applyTranscript(text, { baseText: state.dictationBaseText, isFinal: true });
-            announceLive("Transcription added to message box.");
+            finalizeVoiceTurn(state.voiceForceSend);
           }
         } catch (err) {
           showToast(`STT error: ${err.message}`, "err", 5200);
           announceLive(`Speech transcription failed: ${err.message}`);
+          stopRecordTimer();
+          setVoiceBar("idle");
+          setMicUI("idle");
+          resetVoiceTurn();
         } finally {
           state.isTranscribing = false;
-          setMicUI("idle");
+        }
+        if (continueListening && !state.voiceCancelled) {
+          await startMediaRecording({ isContinuation: true });
         }
       };
 
       recorder.start();
       state.isRecording = true;
-      setMicUI("recording");
-      startRecordTimer();
-      announceLive("Recording started. Click again to stop and transcribe.");
+      setMicUI(isContinuation ? "waiting" : "recording");
+      if (!isContinuation) startRecordTimer();
+
+      const vadStarted = stt.vadAutoStop
+        ? startVadMonitor(stream, {
+            isContinuation,
+            silenceMs: stt.silenceMs,
+            continueWaitMs: stt.continueWaitMs,
+            onAutoStop: () => stopVoiceInput(),
+            onGraceTimeout: () => {
+              graceExpired = true;
+              stopVoiceInput();
+            },
+          })
+        : false;
+
+      if (vadStarted) {
+        setVoiceBar(
+          isContinuation ? "waiting" : "recording",
+          isContinuation
+            ? "Sounds unfinished — keep speaking…"
+            : "Listening (auto-stops when you pause)…",
+          { showSendNow: Boolean(state.voiceTurnText) }
+        );
+      } else {
+        setVoiceBar("recording", "Recording — click mic to stop and transcribe.", {
+          showSendNow: Boolean(state.voiceTurnText),
+        });
+      }
+      announceLive(
+        isContinuation
+          ? "Sounds unfinished. Keep speaking, or pause to send."
+          : stt.vadAutoStop
+            ? "Listening. Pause when finished."
+            : "Recording started. Click again to stop and transcribe."
+      );
     } catch (err) {
       stopMicTracks();
       stopRecordTimer();
+      setVoiceBar("idle");
       setMicUI("idle");
+      resetVoiceTurn();
       const msg =
         err.name === "NotAllowedError"
           ? "Microphone permission denied. Allow mic access in your browser."
@@ -1322,6 +1751,8 @@
   }
 
   function stopVoiceInput() {
+    clearVoiceTimers();
+    stopVadMonitor();
     if (state.recognition) {
       try {
         state.recognition.stop();
@@ -1337,22 +1768,82 @@
         stopMicTracks();
         stopRecordTimer();
         state.isRecording = false;
+        setVoiceBar("idle");
         setMicUI("idle");
       }
+    } else if (state.voiceTurnText) {
+      finalizeVoiceTurn(state.voiceForceSend);
+    }
+  }
+
+  function sendVoiceNow() {
+    state.voiceForceSend = true;
+    if (state.isRecording) {
+      stopVoiceInput();
+    } else if (state.voiceTurnText || els.promptInput.value.trim()) {
+      finalizeVoiceTurn(true);
+    }
+  }
+
+  function cancelVoiceInput() {
+    state.voiceCancelled = true;
+    if (state.isRecording) {
+      stopVoiceInput();
+    } else {
+      finalizeVoiceTurn(false);
     }
   }
 
   function toggleVoiceInput() {
     if (state.isTranscribing) return;
     if (state.isRecording) {
+      state.voiceForceSend = false;
       stopVoiceInput();
       return;
     }
     const engine = state.config?.stt?.engine || "browser";
     if (engine === "browser") {
-      startBrowserDictation();
+      startBrowserDictation({ isContinuation: false });
     } else {
-      startMediaRecording();
+      startMediaRecording({ isContinuation: false });
+    }
+  }
+
+  async function scanScreenWithOcr() {
+    if (state.isScanningScreen) return;
+    state.isScanningScreen = true;
+    if (els.scanScreenBtn) {
+      els.scanScreenBtn.disabled = true;
+      els.scanScreenBtn.classList.add("scanning");
+    }
+    announceLive("Capturing screen text with OCR...");
+    try {
+      const res = await apiJson("/api/ocr/read", {
+        method: "POST",
+        body: JSON.stringify({ target: "screen" }),
+      });
+      const text = String(res.text || "").trim();
+      if (!text) {
+        showToast("No readable text detected on your screen.", "err");
+        announceLive("No text detected on screen.");
+        return;
+      }
+      const existing = els.promptInput.value.trim();
+      const snippet = `[Screen OCR]:\n${text}`;
+      els.promptInput.value = existing ? `${existing}\n\n${snippet}` : snippet;
+      resizePromptInput();
+      els.promptInput.focus();
+      showToast(`Screen text added (${res.engine}${res.truncated ? ", truncated" : ""}).`);
+      announceLive("Screen OCR text added to message box.");
+    } catch (err) {
+      showToast(`OCR error: ${err.message}`, "err", 5600);
+      announceLive(`OCR failed: ${err.message}`);
+    } finally {
+      state.isScanningScreen = false;
+      if (els.scanScreenBtn) {
+        els.scanScreenBtn.disabled = false;
+        els.scanScreenBtn.classList.remove("scanning");
+      }
     }
   }
 
@@ -1517,6 +2008,9 @@
   });
 
   els.micBtn.addEventListener("click", toggleVoiceInput);
+  els.scanScreenBtn?.addEventListener("click", scanScreenWithOcr);
+  els.voiceSendNowBtn?.addEventListener("click", sendVoiceNow);
+  els.voiceCancelBtn?.addEventListener("click", cancelVoiceInput);
 
   els.tasksToggleBtn.addEventListener("click", () => {
     setTasksPanelOpen(els.tasksPanel.hidden);
@@ -1568,7 +2062,10 @@
 
   els.chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (state.isRecording) stopVoiceInput();
+    if (state.isRecording) {
+      state.voiceCancelled = true;
+      stopVoiceInput();
+    }
     const text = els.promptInput.value.trim();
     if (!text) return;
     els.promptInput.value = "";
@@ -1594,6 +2091,9 @@
     } else if (e.altKey && e.key.toLowerCase() === "m") {
       e.preventDefault();
       toggleVoiceInput();
+    } else if (e.altKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      scanScreenWithOcr();
     }
   });
 
@@ -1604,7 +2104,11 @@
   window.addEventListener("pageshow", (ev) => {
     if (ev.persisted) loadConfig();
   });
-  window.addEventListener("pagehide", stopSpeaking);
+  window.addEventListener("pagehide", () => {
+    stopSpeaking();
+    clearVoiceTimers();
+    stopMicTracks();
+  });
 
   // Parallel initial load
   Promise.all([loadConfig(), loadConversations(), loadTasks(), loadHealth()]);

@@ -253,7 +253,26 @@
             <div class="field field-full">
               <div class="checkbox-row">
                 <input type="checkbox" id="stt-auto-send" name="stt_auto_send">
-                <label for="stt-auto-send">Auto-send message immediately after speaking</label>
+                <label for="stt-auto-send">Auto-send message after speaking</label>
+              </div>
+            </div>
+
+            <div class="field field-full">
+              <div class="checkbox-row">
+                <input type="checkbox" id="stt-vad-auto-stop" name="stt_vad_auto_stop" checked>
+                <label for="stt-vad-auto-stop">Hands-free auto-stop when I pause speaking (live mic silence detection)</label>
+              </div>
+            </div>
+
+            <div class="field" id="stt-silence-field">
+              <label for="stt-silence-ms">Pause timeout: <strong id="stt-silence-val">1.5s</strong></label>
+              <input type="range" id="stt-silence-ms" name="stt_silence_ms" min="600" max="4000" step="100" value="1500">
+            </div>
+
+            <div class="field">
+              <div class="checkbox-row">
+                <input type="checkbox" id="stt-smart-continue" name="stt_smart_continue" checked>
+                <label for="stt-smart-continue">Wait to record more if sentence sounds unfinished (e.g. ends with "and", "because", "um")</label>
               </div>
             </div>
           </div>
@@ -275,7 +294,7 @@
         <div class="settings-section-head">
           <div>
             <h2 id="sec-adv-title">Advanced Agent Settings</h2>
-            <p class="hint">Tune generation temperature, output length, max tool steps per turn, and system prompt.</p>
+            <p class="hint">Tune generation temperature, output length, max tool steps per turn, screen OCR, and system prompt.</p>
           </div>
         </div>
 
@@ -300,6 +319,11 @@
               <label for="setting-system-prompt">System Prompt</label>
               <textarea id="setting-system-prompt" name="system_prompt" rows="5"></textarea>
             </div>
+          </div>
+
+          <div class="test-row ocr-check-row">
+            <button type="button" id="check-ocr-btn" class="btn btn-ghost btn-sm">Check Screen OCR</button>
+            <span id="ocr-status" class="test-status" role="status"></span>
           </div>
 
           <p class="hint config-path-hint" id="config-path-hint"></p>

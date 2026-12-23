@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
+from backend.ocr import OCRError, capture_and_ocr, detect_ocr_capabilities
 from backend.providers import list_ollama_models, test_provider_connection
 from backend.tools import execute_tool
 from backend.stt import STTError, detect_local_stt, test_stt_connection, transcribe_audio
@@ -202,6 +203,10 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             self._send_json(200, detect_local_stt(whisper_url=whisper_url, compat_url=compat_url))
             return
 
+        if path == "/api/ocr/status":
+            self._send_json(200, detect_ocr_capabilities())
+            return
+
         if path == "/api/conversations":
             self._send_json(200, {"conversations": self.db.list_conversations()})
             return
@@ -292,6 +297,15 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                         s_cfg[field] = s_in[field].strip()
                 if "auto_send" in s_in:
                     s_cfg["auto_send"] = bool(s_in["auto_send"])
+                if "vad_auto_stop" in s_in:
+                    s_cfg["vad_auto_stop"] = bool(s_in["vad_auto_stop"])
+                if "smart_continue" in s_in:
+                    s_cfg["smart_continue"] = bool(s_in["smart_continue"])
+                if "silence_ms" in s_in:
+                    try:
+                        s_cfg["silence_ms"] = max(600, min(5000, int(s_in["silence_ms"])))
+                    except (TypeError, ValueError):
+                        pass
                 if s_in.get("clear_api_key"):
                     s_cfg["api_key"] = ""
                 elif isinstance(s_in.get("api_key"), str) and s_in["api_key"].strip():
@@ -377,6 +391,23 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             if isinstance(body.get("api_key"), str) and body["api_key"].strip():
                 stt_cfg["api_key"] = body["api_key"].strip()
             self._send_json(200, test_stt_connection(stt_cfg, cfg))
+            return
+
+        if path == "/api/ocr/read":
+            cfg = load_config()
+            target = str(body.get("target") or "screen").strip().lower()
+            image_path = str(body.get("image_path") or "").strip() or None
+            language = str(body.get("language") or (cfg.get("stt") or {}).get("language") or "en")
+            try:
+                res = capture_and_ocr(
+                    target=target,
+                    image_path=image_path,
+                    workspace_dir=cfg.get("workspace_dir") or ".",
+                    language=language,
+                )
+                self._send_json(200, res)
+            except OCRError as exc:
+                self._send_json(400, {"error": str(exc)})
             return
 
         if path == "/api/config/reveal":

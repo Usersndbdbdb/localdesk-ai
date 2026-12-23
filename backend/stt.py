@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,12 +16,193 @@ DEFAULT_STT_CONFIG: dict[str, Any] = {
     "engine": "browser",  # "browser" | "whisper_http" | "openai_compat" | "gemini"
     "language": "en",
     "auto_send": False,
+    "vad_auto_stop": True,
+    "silence_ms": 1500,
+    "smart_continue": True,
     "base_url": "http://127.0.0.1:5001/v1",
     "model": "base.en",
     "api_key": "",
 }
 
 MAX_AUDIO_BYTES = 16 * 1024 * 1024  # 16 MB raw audio (~8+ minutes of 16 kHz mono WAV)
+
+_INCOMPLETE_FILLER_ONLY = {
+    "um",
+    "uh",
+    "er",
+    "ah",
+    "hmm",
+    "hm",
+    "erm",
+    "uhh",
+    "umm",
+    "wait",
+    "hold on",
+    "just a second",
+    "one second",
+    "one moment",
+    "let me think",
+    "hey shuma",
+    "ok shuma",
+    "okay shuma",
+    "shuma",
+    "actually",
+    "well",
+    "so",
+}
+
+_INCOMPLETE_TRAILING_WORDS = {
+    "and",
+    "but",
+    "or",
+    "nor",
+    "so",
+    "because",
+    "if",
+    "unless",
+    "although",
+    "though",
+    "while",
+    "when",
+    "whenever",
+    "where",
+    "whereas",
+    "since",
+    "until",
+    "before",
+    "after",
+    "that",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "whether",
+    "to",
+    "for",
+    "of",
+    "with",
+    "without",
+    "about",
+    "into",
+    "from",
+    "by",
+    "between",
+    "through",
+    "during",
+    "toward",
+    "towards",
+    "against",
+    "among",
+    "around",
+    "the",
+    "a",
+    "an",
+    "my",
+    "your",
+    "his",
+    "her",
+    "our",
+    "their",
+    "this",
+    "these",
+    "those",
+    "called",
+    "named",
+    "like",
+    "such",
+    "than",
+    "um",
+    "uh",
+    "er",
+    "ah",
+    "hmm",
+    "hm",
+    "erm",
+    "uhh",
+    "umm",
+    "in",
+    "on",
+    "at",
+}
+
+_INCOMPLETE_TRAILING_PHRASES = (
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "i want to",
+    "i need to",
+    "help me",
+    "tell me",
+    "show me",
+    "open the",
+    "check the",
+    "hold on",
+    "wait a",
+    "just a",
+    "for example",
+    "such as",
+    "instead of",
+    "kind of",
+    "sort of",
+    "going to",
+    "trying to",
+    "want to",
+    "need to",
+    "have to",
+)
+
+_COMPLETE_PHRASAL_SUFFIXES = {
+    "log in",
+    "sign in",
+    "zoom in",
+    "check in",
+    "turn on",
+    "switch on",
+    "power on",
+}
+
+
+def analyze_utterance_completeness(text: str) -> dict[str, Any]:
+    """Fast heuristic deciding whether a paused voice transcript sounds unfinished."""
+    raw = str(text or "").strip()
+    if not raw:
+        return {"incomplete": False, "reason": ""}
+
+    # Explicit trailing continuation punctuation
+    if raw.endswith(("...", "…", ",", ";", ":", "-", "—", "–")):
+        return {"incomplete": True, "reason": "trailing_punctuation"}
+
+    # Strip trailing period(s) for word checks (Whisper often appends '.' mid-thought)
+    had_terminal_q_or_excl = raw.endswith(("?", "!"))
+    normalized = re.sub(r"[.!?\s]+$", "", raw).lower()
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized:
+        return {"incomplete": False, "reason": ""}
+
+    if normalized in _INCOMPLETE_FILLER_ONLY:
+        return {"incomplete": True, "reason": "filler_or_wake_phrase"}
+
+    words = re.findall(r"[a-z0-9']+", normalized)
+    if not words:
+        return {"incomplete": False, "reason": ""}
+
+    # Multi-word questions/exclamations ("Who is that?", "Stop now!") are complete
+    if had_terminal_q_or_excl and len(words) >= 2:
+        return {"incomplete": False, "reason": ""}
+
+    last_two = " ".join(words[-2:]) if len(words) >= 2 else ""
+    if last_two in _COMPLETE_PHRASAL_SUFFIXES:
+        return {"incomplete": False, "reason": ""}
+
+    for phrase in _INCOMPLETE_TRAILING_PHRASES:
+        if normalized.endswith(phrase):
+            return {"incomplete": True, "reason": f"trailing_phrase:{phrase}"}
+
+    if words[-1] in _INCOMPLETE_TRAILING_WORDS:
+        return {"incomplete": True, "reason": f"trailing_word:{words[-1]}"}
+
+    return {"incomplete": False, "reason": ""}
 
 
 class STTError(Exception):
@@ -222,13 +404,24 @@ def transcribe_audio(
         if "json" in resp_ctype:
             try:
                 data = json.loads(raw_text)
+                text = str(data.get("text") or "").strip()
+                comp = analyze_utterance_completeness(text)
                 return {
-                    "text": str(data.get("text") or "").strip(),
+                    "text": text,
                     "language": str(data.get("language") or lang),
+                    "incomplete": comp["incomplete"],
+                    "incomplete_reason": comp["reason"],
                 }
             except json.JSONDecodeError as exc:
                 raise STTError("Invalid JSON returned by STT server.") from exc
-        return {"text": raw_text.strip(), "language": lang}
+        text = raw_text.strip()
+        comp = analyze_utterance_completeness(text)
+        return {
+            "text": text,
+            "language": lang,
+            "incomplete": comp["incomplete"],
+            "incomplete_reason": comp["reason"],
+        }
 
     if engine == "gemini":
         if not api_key:
@@ -263,7 +456,14 @@ def transcribe_audio(
             raise STTError("Invalid JSON returned by Gemini Transcribe API.") from exc
 
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
-            return {"text": data["output_text"].strip(), "language": lang}
+            text = data["output_text"].strip()
+            comp = analyze_utterance_completeness(text)
+            return {
+                "text": text,
+                "language": lang,
+                "incomplete": comp["incomplete"],
+                "incomplete_reason": comp["reason"],
+            }
 
         parts: list[str] = []
         for step in data.get("steps") or []:
@@ -272,7 +472,14 @@ def transcribe_audio(
             for item in step.get("content") or []:
                 if item.get("type") == "text" and item.get("text"):
                     parts.append(str(item["text"]))
-        return {"text": " ".join(parts).strip(), "language": lang}
+        text = " ".join(parts).strip()
+        comp = analyze_utterance_completeness(text)
+        return {
+            "text": text,
+            "language": lang,
+            "incomplete": comp["incomplete"],
+            "incomplete_reason": comp["reason"],
+        }
 
     raise STTError(f"STT engine '{engine}' runs in the browser or is unsupported on the server.")
 

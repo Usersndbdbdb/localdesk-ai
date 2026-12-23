@@ -102,6 +102,7 @@
             <button type="button" class="quick-btn" data-prompt="Check my PC RAM, CPU cores, OS, and disk space.">Check my PC specs</button>
             <button type="button" class="quick-btn" data-prompt="List the files in my workspace directory.">List workspace files</button>
             <button type="button" class="quick-btn" data-prompt="Write a small Python script to organize files by extension in a folder.">File-organizer script</button>
+            <button type="button" class="quick-btn" data-prompt="Read my screen and explain what you see.">Read my screen</button>
           </div>
           <p class="empty-hint" id="empty-key-hint" hidden>
             No API key saved for the active cloud provider yet — open <a href="/settings#provider">Settings &amp; API Keys</a> to add one or switch to offline Ollama.
@@ -109,7 +110,31 @@
         </div>
       </section>
 
+      <div class="voice-status-bar" id="voice-status-bar" hidden role="status" aria-live="polite">
+        <span class="voice-dot" aria-hidden="true"></span>
+        <span class="voice-level-track" aria-hidden="true"><span class="voice-level-fill" id="voice-level-fill"></span></span>
+        <span class="voice-status-text" id="voice-status-text">Listening…</span>
+        <div class="spacer"></div>
+        <button type="button" id="voice-send-now-btn" class="btn btn-primary btn-sm">Send Now</button>
+        <button type="button" id="voice-cancel-btn" class="btn btn-ghost btn-sm">Cancel</button>
+      </div>
+
       <form class="composer" id="chat-form">
+        <button
+          type="button"
+          id="scan-screen-btn"
+          class="btn btn-ghost btn-icon ocr-btn"
+          aria-label="Read screen with OCR"
+          title="Capture screen text with offline OCR (Alt+S)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8V6a2 2 0 0 1 2-2h2"/>
+            <path d="M4 16v2a2 2 0 0 0 2 2h2"/>
+            <path d="M16 4h2a2 2 0 0 1 2 2v2"/>
+            <path d="M16 20h2a2 2 0 0 0 2-2v-2"/>
+            <rect x="7" y="8" width="10" height="8" rx="1"/>
+          </svg>
+        </button>
         <button
           type="button"
           id="mic-btn"
@@ -128,7 +153,7 @@
         <textarea
           id="prompt-input"
           rows="1"
-          placeholder="Ask anything or click the mic to speak... (Enter to send, Shift+Enter newline)"
+          placeholder="Ask anything, click mic to speak, or scan your screen... (Enter to send)"
           aria-label="Message input"
           required
         ></textarea>

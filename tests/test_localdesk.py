@@ -1024,6 +1024,150 @@ class LocalDeskTests(unittest.TestCase):
         self.assertIn("open_app", sys_msg)
         self.assertIn("ALWAYS use `open_app` instead of `run_shell`", sys_msg)
         self.assertIn("open_app", [t["function"]["name"] for t in captured_tools])
+        self.assertIn("read_screen", [t["function"]["name"] for t in captured_tools])
+        self.assertIn("read_screen", sys_msg)
+
+    def test_ocr_tool_endpoints_and_validation(self):
+        from unittest.mock import patch
+        from backend.ocr import OCRError, capture_and_ocr, detect_ocr_capabilities
+        from backend.tools import is_read_only_tool
+
+        # 1. Privacy: read_screen must remain approval-gated (NOT read-only)
+        self.assertFalse(is_read_only_tool("read_screen"))
+
+        # 2. Invalid target / extension / missing image rejected
+        ws = tempfile.mkdtemp(prefix="localdesk_ocr_ws_")
+        with self.assertRaises(OCRError):
+            capture_and_ocr(target="invalid_target", workspace_dir=ws)
+        with self.assertRaises(OCRError):
+            capture_and_ocr(target="image", image_path="", workspace_dir=ws)
+        bad_file = Path(ws) / "notes.txt"
+        bad_file.write_text("not an image", encoding="utf-8")
+        with self.assertRaises(OCRError):
+            capture_and_ocr(target="image", image_path="notes.txt", workspace_dir=ws)
+
+        # 3. Mock Windows WinRT OCR detection and image OCR truncation
+        fake_png = Path(ws) / "shot.png"
+        fake_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        with (
+            patch("backend.ocr.platform.system", return_value="Windows"),
+            patch("backend.ocr._find_win_powershell", return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            patch("backend.ocr._find_tesseract", return_value=None),
+        ):
+            caps = detect_ocr_capabilities()
+            self.assertTrue(caps["ready"])
+            self.assertEqual(caps["ocr_engine"], "windows_ocr")
+            self.assertEqual(caps["screenshot_tool"], "powershell_gdi")
+
+        with (
+            patch("backend.ocr.platform.system", return_value="Windows"),
+            patch("backend.ocr._find_win_powershell", return_value=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            patch("backend.ocr._run_windows_ps_ocr", return_value="Line 1\n" + ("A" * 500)),
+        ):
+            res = capture_and_ocr(target="image", image_path="shot.png", workspace_dir=ws, max_chars=250)
+            self.assertEqual(res["engine"], "windows_ocr")
+            self.assertTrue(res["truncated"])
+            self.assertIn("Line 1", res["text"])
+            self.assertIn("[truncated]", res["text"])
+
+        # 4. read_screen tool wrapper returns formatted OCR output and handles errors
+        with patch("backend.ocr.capture_and_ocr", return_value={"text": "SyntaxError: invalid syntax", "engine": "windows_ocr", "target": "screen", "chars": 27, "truncated": False}):
+            out = execute_tool("read_screen", {"target": "screen"}, ws)
+            self.assertIn("Screen OCR via windows_ocr", out)
+            self.assertIn("SyntaxError: invalid syntax", out)
+
+        with patch("backend.ocr.capture_and_ocr", side_effect=OCRError("Missing tesseract-ocr")):
+            err_out = execute_tool("read_screen", {}, ws)
+            self.assertIn("Error: Missing tesseract-ocr", err_out)
+
+        # 5. HTTP endpoints /api/ocr/status and /api/ocr/read
+        with self._req("/api/ocr/status") as resp:
+            self.assertEqual(resp.status, 200)
+            st = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("ocr_engine", st)
+            self.assertIn("screenshot_tool", st)
+
+        with patch("backend.server.capture_and_ocr", return_value={"text": "Hello screen", "engine": "tesseract", "target": "screen", "chars": 12, "truncated": False}):
+            with self._req("/api/ocr/read", method="POST", data={"target": "screen"}) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["text"], "Hello screen")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/ocr/read", method="POST", data={"target": "bogus"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_stt_completeness_and_smart_config(self):
+        from backend.stt import analyze_utterance_completeness
+
+        # Incomplete mid-thought utterances -> should wait to record more
+        for phrase in (
+            "Open Chrome and",
+            "Can you check the error because.",
+            "Search for files in the",
+            "Wait...",
+            "Let me think,",
+            "um",
+            "Hey Shuma",
+            "Can you",
+            "Create a file called",
+            "Open the file in",
+        ):
+            res = analyze_utterance_completeness(phrase)
+            self.assertTrue(res["incomplete"], f"Expected incomplete for {phrase!r}, got {res}")
+
+        # Complete utterances -> should send immediately
+        for phrase in (
+            "Open Chrome",
+            "Check my RAM.",
+            "Who is that?",
+            "Read my screen and explain this error!",
+            "Yes",
+            "Stop",
+            "Log in.",
+            "Turn on.",
+        ):
+            res = analyze_utterance_completeness(phrase)
+            self.assertFalse(res["incomplete"], f"Expected complete for {phrase!r}, got {res}")
+
+        # Verify smart STT config fields persist and silence_ms is clamped to [600, 5000]
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={"stt": {"vad_auto_stop": True, "silence_ms": 100, "smart_continue": False}},
+        ) as resp:
+            out_low = json.loads(resp.read().decode("utf-8"))["stt"]
+        self.assertTrue(out_low["vad_auto_stop"])
+        self.assertEqual(out_low["silence_ms"], 600)
+        self.assertFalse(out_low["smart_continue"])
+
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={"stt": {"silence_ms": 99999, "smart_continue": True}},
+        ) as resp:
+            out_hi = json.loads(resp.read().decode("utf-8"))["stt"]
+        self.assertEqual(out_hi["silence_ms"], 5000)
+        self.assertTrue(out_hi["smart_continue"])
+
+        # Restore defaults
+        with self._req(
+            "/api/config",
+            method="POST",
+            data={"stt": {"vad_auto_stop": True, "silence_ms": 1500, "smart_continue": True}},
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+
+        # Verify UI assets serve new controls
+        with self._req("/") as resp:
+            home = resp.read().decode("utf-8")
+            self.assertIn('id="scan-screen-btn"', home)
+            self.assertIn('id="voice-status-bar"', home)
+        with self._req("/settings") as resp:
+            settings = resp.read().decode("utf-8")
+            self.assertIn('id="stt-vad-auto-stop"', settings)
+            self.assertIn('id="stt-smart-continue"', settings)
+            self.assertIn('id="check-ocr-btn"', settings)
 
 
 if __name__ == "__main__":

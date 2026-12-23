@@ -127,6 +127,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_screen",
+            "description": "Capture the user's screen or active window (or inspect an image file) and extract visible text with offline OCR. Use this when the user asks you to read, explain, inspect, or debug what is currently on their screen or in a screenshot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["screen", "active_window", "image"],
+                        "description": "What to read: 'screen' (primary monitor, default), 'active_window' (currently focused window), or 'image' (existing image file path).",
+                    },
+                    "image_path": {
+                        "type": "string",
+                        "description": "Path to a screenshot/image file (used only when target is 'image').",
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional OCR language code (default 'en', or 'hi', 'auto').",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "list_tasks",
             "description": "List persistent tasks saved in SQLite (survives restarts), including status, plan, completed/pending steps, errors, retries, and required approvals.",
             "parameters": {
@@ -610,6 +636,23 @@ def execute_tool(
             raw_args = args.get("args")
             app_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
             return _open_app(str(args.get("target") or ""), app_args, workspace_dir)
+
+        if name == "read_screen":
+            from backend.ocr import OCRError, capture_and_ocr
+
+            try:
+                res = capture_and_ocr(
+                    target=str(args.get("target") or "screen"),
+                    image_path=str(args.get("image_path") or "") or None,
+                    workspace_dir=workspace_dir,
+                    language=str(args.get("language") or "en"),
+                )
+            except OCRError as exc:
+                return f"Error: {exc}"
+            if not res["text"]:
+                return f"No readable text detected ({res['target']}, engine: {res['engine']})."
+            header = f"[Screen OCR via {res['engine']} — {res['target']}, {res['chars']} chars]"
+            return f"{header}\n{res['text']}"
 
         if name == "list_tasks":
             if db is None:

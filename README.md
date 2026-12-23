@@ -64,9 +64,23 @@ LocalDesk AI supports **5 TTS modes** (enable **Voice** in the top bar for auto-
      ```
    - Then in **Settings → Voice / Text-to-Speech (TTS)**, choose **Piper HTTP Server** (`http://127.0.0.1:5000`), click **Detect Local TTS**, and click **Test Voice**.
 
+## Screen Reading (Offline OCR)
+
+LocalDesk AI can read text directly from your screen, active window, or saved screenshot image using **zero extra Python packages**:
+- **Windows (Zero Download):** Uses built-in **`Windows.Media.Ocr.OcrEngine`** + GDI capture via Windows PowerShell 5.1 (DPI-aware; optional Tesseract CLI fallback).
+- **Linux / macOS:** Uses **`scrot`** / **`grim`** / **`maim`** / **`gnome-screenshot`** / **`screencapture`** + **`tesseract`**. On Ubuntu/Debian: `sudo apt install tesseract-ocr scrot` (or `grim` on Wayland).
+- **Two ways to use it:**
+  - Ask Shuma in chat (e.g. *"Read my screen and explain this error"* — runs the approval-gated `read_screen` tool).
+  - Click the **Scan Screen** icon button next to the mic (or press `Alt+S`) to extract screen text directly into your message box.
+- Check readiness anytime in **Settings → Advanced → Check Screen OCR**.
+
 ## Voice Input / Speech-to-Text (STT) Setup
 
-Click the **microphone button** next to the message box (or press `Alt+M`) to talk to LocalDesk AI / Shuma. LocalDesk AI encodes microphone audio to **16 kHz mono WAV** directly in the browser (no `ffmpeg` required on Windows or Linux) and supports **4 STT modes**:
+Click the **microphone button** next to the message box (or press `Alt+M`) to talk to LocalDesk AI / Shuma. LocalDesk AI encodes microphone audio to **16 kHz mono WAV** directly in the browser (no `ffmpeg` required on Windows or Linux) and includes **hands-free smart turn detection**:
+- **Auto-stop on pause:** Live Web Audio volume/VAD detects when you stop speaking (default `1.5s`, adjustable `0.6s–4.0s` in **Settings → Voice Input**).
+- **Smart continuation ("Wait to record more"):** If a paused clip sounds unfinished (e.g. ends with `"and"`, `"because"`, `"um"`, `"..."`, `","`, or `"hey shuma"`), it shows **Sounds unfinished — keep speaking…** and re-opens the mic for a short grace window (`~3.5s`, up to 2 rounds) before auto-sending — with **Send Now** and **Cancel** buttons right above the input bar.
+
+Supported STT modes:
 
 1. **Browser Built-in (Default — 0 MB, Chrome/Edge/Brave)**
    - Works instantly with zero install. On Firefox/Linux (where Web Speech API isn't built in), use **Whisper HTTP Server** or **Gemini 3.5 Transcribe**.
@@ -83,9 +97,8 @@ Click the **microphone button** next to the message box (or press `Alt+M`) to ta
      .\setup-stt-windows.bat
      .\setup-stt-windows.bat --start
      ```
-   - Open **Settings → Voice Input / Speech-to-Text (STT)**, choose **Whisper HTTP Server (Recommended Offline)**, and click **Test STT**.
+   - Open **Settings → Voice Input / Speech-to-Text (STT)**, choose **Whisper HTTP Server (Offline — faster-whisper, port 5001)**, and click **Test STT**.
 3. **`whisper.cpp` / OpenAI-Compatible STT (`/v1/audio/transcriptions`)**
    - Works with a local `whisper.cpp` server, Groq (`whisper-large-v3-turbo`), or OpenAI (`gpt-4o-mini-transcribe` / `whisper-1`, reuses your saved OpenAI key for `api.openai.com`).
 4. **Google Gemini 3.5 Transcribe (`gemini-3.5-transcribe`)**
    - Select **Google Gemini 3.5 Transcribe** in Settings; it automatically reuses your saved Gemini API key.
-

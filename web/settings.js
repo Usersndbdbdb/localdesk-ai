@@ -91,6 +91,11 @@
     sttApiKey: $("stt-api-key"),
     sttApiKeyStatus: $("stt-api-key-status"),
     sttAutoSend: $("stt-auto-send"),
+    sttVadAutoStop: $("stt-vad-auto-stop"),
+    sttSilenceField: $("stt-silence-field"),
+    sttSilenceMs: $("stt-silence-ms"),
+    sttSilenceVal: $("stt-silence-val"),
+    sttSmartContinue: $("stt-smart-continue"),
     detectSttBtn: $("detect-stt-btn"),
     testSttBtn: $("test-stt-btn"),
     testSttStatus: $("test-stt-status"),
@@ -99,6 +104,8 @@
     settingMaxTokens: $("setting-max-tokens"),
     settingMaxSteps: $("setting-max-steps"),
     settingSysPrompt: $("setting-system-prompt"),
+    checkOcrBtn: $("check-ocr-btn"),
+    ocrStatus: $("ocr-status"),
     configPathHint: $("config-path-hint"),
     toastRegion: $("toast-region"),
     liveAnnouncer: $("live-announcer"),
@@ -592,6 +599,13 @@
       stt.model ||
       (engine === "gemini" ? "gemini-3.5-transcribe" : engine === "openai_compat" ? "whisper-1" : "base.en");
     els.sttAutoSend.checked = Boolean(stt.auto_send);
+    const vadEnabled = stt.vad_auto_stop !== false;
+    els.sttVadAutoStop.checked = vadEnabled;
+    const silMs = Math.max(600, Math.min(4000, Number(stt.silence_ms) || 1500));
+    els.sttSilenceMs.value = String(silMs);
+    els.sttSilenceVal.textContent = `${(silMs / 1000).toFixed(1)}s`;
+    els.sttSilenceField.hidden = !vadEnabled;
+    els.sttSmartContinue.checked = stt.smart_continue !== false;
     els.sttApiKey.value = "";
     els.sttApiKeyStatus.textContent = stt.has_api_key
       ? `(Saved: ${stt.api_key_masked})`
@@ -823,7 +837,29 @@
   els.sttEngine.addEventListener("change", (e) => {
     syncSttFieldsForEngine(e.target.value, true);
   });
+  els.sttVadAutoStop.addEventListener("change", () => {
+    els.sttSilenceField.hidden = !els.sttVadAutoStop.checked;
+  });
+  els.sttSilenceMs.addEventListener("input", () => {
+    const ms = Number(els.sttSilenceMs.value) || 1500;
+    els.sttSilenceVal.textContent = `${(ms / 1000).toFixed(1)}s`;
+  });
   els.detectSttBtn.addEventListener("click", () => detectLocalStt(false));
+  els.checkOcrBtn.addEventListener("click", async () => {
+    els.checkOcrBtn.disabled = true;
+    els.ocrStatus.textContent = "Checking OCR...";
+    els.ocrStatus.className = "test-status";
+    try {
+      const data = await apiJson("/api/ocr/status");
+      els.ocrStatus.textContent = data.hint || (data.ready ? "Screen OCR ready." : "Screen OCR unavailable.");
+      els.ocrStatus.className = `test-status ${data.ready ? "ok" : "err"}`;
+    } catch (err) {
+      els.ocrStatus.textContent = err.message;
+      els.ocrStatus.className = "test-status err";
+    } finally {
+      els.checkOcrBtn.disabled = false;
+    }
+  });
   els.testSttBtn.addEventListener("click", async () => {
     const seq = ++state.testSttSeq;
     els.testSttBtn.disabled = true;
@@ -875,6 +911,9 @@
       engine: els.sttEngine.value,
       language: els.sttLanguage.value.trim() || "en",
       auto_send: Boolean(els.sttAutoSend.checked),
+      vad_auto_stop: Boolean(els.sttVadAutoStop.checked),
+      silence_ms: Number(els.sttSilenceMs.value) || 1500,
+      smart_continue: Boolean(els.sttSmartContinue.checked),
       base_url: els.sttBaseUrl.value.trim(),
       model: els.sttModel.value.trim(),
     };

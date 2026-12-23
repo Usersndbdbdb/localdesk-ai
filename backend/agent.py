@@ -112,6 +112,7 @@ def run_agent_turn(
             f"\n\nHost OS: {os_name}. Current workspace directory: {workspace_dir}. "
             "Use tools when the user asks you to inspect files, check the system, or perform tasks. "
             "To open desktop applications, software, folders, files, or websites, ALWAYS use `open_app` instead of `run_shell` so GUI apps launch detached without blocking. "
+            "To read text on the user's screen or inside a screenshot/image file, use `read_screen`. "
             "For multi-step or long-running tasks, use `manage_task` and `list_tasks` to persist status, plan, steps, errors, retries, and approvals in SQLite."
         )
         try:

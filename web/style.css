@@ -1381,16 +1381,24 @@ dialog::backdrop {
 }
 
 /* Voice Input / Microphone Button */
-.mic-btn {
+.mic-btn,
+.ocr-btn {
   min-inline-size: 38px;
   min-block-size: 38px;
   gap: 5px;
   flex: none;
 }
 
-.mic-btn:hover {
+.mic-btn:hover,
+.ocr-btn:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.ocr-btn.scanning {
+  border-color: var(--accent);
+  color: var(--accent);
+  animation: micPulse 1.1s ease-in-out infinite;
 }
 
 .mic-btn.recording {
@@ -1398,6 +1406,11 @@ dialog::backdrop {
   color: var(--danger);
   background: var(--danger-bg);
   animation: micPulse 1.2s ease-in-out infinite;
+}
+
+.mic-btn.waiting {
+  border-color: var(--warn);
+  color: var(--warn);
 }
 
 .mic-btn.transcribing {
@@ -1411,6 +1424,72 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
 }
 
+.voice-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.82rem;
+  flex-wrap: wrap;
+}
+
+.voice-status-bar[hidden] {
+  display: none;
+}
+
+.voice-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex: none;
+  animation: micPulse 1.1s ease-in-out infinite;
+}
+
+.voice-status-bar.waiting .voice-dot {
+  background: var(--warn);
+}
+
+.voice-status-bar.transcribing .voice-dot {
+  background: var(--accent);
+}
+
+.voice-level-track {
+  width: 56px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  flex: none;
+}
+
+.voice-level-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+
+.voice-status-text {
+  color: var(--text);
+  font-weight: 500;
+}
+
+#stt-silence-ms {
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.ocr-check-row {
+  margin-top: 8px;
+}
+
 @keyframes micPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.65; }
@@ -1421,24 +1500,34 @@ dialog::backdrop {
   align-items: center;
   gap: 8px;
   font-size: 0.84rem;
-  min-block-size: 32px;
+  min-block-size: 36px;
+  cursor: pointer;
 }
 
 .checkbox-row input[type="checkbox"] {
   margin: 0;
   inline-size: 16px;
   block-size: 16px;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mic-btn.recording {
+  .mic-btn.recording,
+  .ocr-btn.scanning,
+  .voice-dot {
     animation: none;
   }
 }
 
 @media (pointer: coarse) {
-  .mic-btn {
+  .mic-btn,
+  .ocr-btn {
     min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+  .checkbox-row {
     min-block-size: 44px;
   }
 }
