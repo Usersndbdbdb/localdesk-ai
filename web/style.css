@@ -890,6 +890,11 @@ dialog::backdrop {
   font-size: 0.84rem;
 }
 
+.field[hidden],
+.ollama-box[hidden] {
+  display: none;
+}
+
 .field-full {
   grid-column: 1 / -1;
 }
@@ -1437,3 +1442,174 @@ dialog::backdrop {
     min-block-size: 44px;
   }
 }
+
+/* Dedicated Settings & API Keys Page (/settings) */
+.settings-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-hint a {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.settings-body {
+  height: auto;
+  min-height: 100dvh;
+  background: var(--bg);
+}
+
+.settings-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-topbar-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+
+.settings-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.settings-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.settings-brand h1 {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 700;
+}
+
+.settings-nav {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+
+.settings-nav-link {
+  text-decoration: none;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.settings-nav-link:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.settings-nav-link[aria-current="location"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+@media (forced-colors: active) {
+  .settings-nav-link[aria-current="location"] {
+    outline: 2px solid Highlight;
+  }
+}
+
+.settings-main {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 20px 16px 40px;
+}
+
+.settings-banner {
+  margin-bottom: 16px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.settings-container {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-section {
+  scroll-margin-top: 84px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.settings-section-head h2 {
+  margin: 0 0 3px;
+  font-size: 1.08rem;
+}
+
+.settings-savebar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 960px) {
+  .settings-topbar-inner,
+  .settings-nav {
+    flex-wrap: wrap;
+  }
+  .settings-section {
+    scroll-margin-top: 128px;
+  }
+}
+
+@media (max-width: 768px) {
+  .settings-section {
+    padding: 14px;
+  }
+  .settings-topbar-inner {
+    padding: 10px 12px;
+  }
+}
+

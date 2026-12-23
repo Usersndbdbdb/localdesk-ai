@@ -1,16 +1,6 @@
 (() => {
   "use strict";
 
-  const MODEL_SUGGESTIONS = {
-    ollama: ["qwen2.5:3b", "llama3.2:3b", "qwen2.5-coder:7b", "gemma3:4b", "phi4-mini"],
-    llamacpp: ["local-model"],
-    openai: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
-    anthropic: ["claude-3-5-haiku-latest", "claude-sonnet-4-0"],
-    gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
-    openrouter: ["openai/gpt-4o-mini", "google/gemini-2.5-flash", "anthropic/claude-3.5-haiku"],
-    custom: [],
-  };
-
   const state = {
     config: null,
     conversations: [],
@@ -18,8 +8,6 @@
     isSending: false,
     abortCtrl: null,
     searchQuery: "",
-    draftProviders: {},
-    revealedKeyFor: null,
     copyUid: 0,
     lastToastMsg: "",
     lastCopyMsg: "",
@@ -27,9 +15,8 @@
     resizeRaf: 0,
     searchTimer: 0,
     activeAudio: null,
+    activeAudioUrl: null,
     activeSpeakBtn: null,
-    ttsStatus: null,
-    sttStatus: null,
     isRecording: false,
     isTranscribing: false,
     recognition: null,
@@ -76,68 +63,6 @@
     stopBtn: $("stop-btn"),
     newChatBtn: $("new-chat-btn"),
     toggleSidebarBtn: $("toggle-sidebar-btn"),
-    openSettingsBtn: $("open-settings-btn"),
-    settingsDialog: $("settings-dialog"),
-    closeSettingsBtn: $("close-settings-btn"),
-    cancelSettingsBtn: $("cancel-settings-btn"),
-    settingsForm: $("settings-form"),
-    activeProvider: $("active-provider"),
-    executionMode: $("execution-mode"),
-    workspaceDir: $("workspace-dir"),
-    providerEditorTitle: $("provider-editor-title"),
-    providerModePill: $("provider-mode-pill"),
-    providerBaseUrl: $("provider-base-url"),
-    providerModel: $("provider-model"),
-    modelSuggestions: $("model-suggestions"),
-    providerApiKey: $("provider-api-key"),
-    apiKeyStatus: $("api-key-status"),
-    apiKeyHint: $("api-key-hint"),
-    apiKeyField: $("api-key-field"),
-    toggleKeyVisBtn: $("toggle-key-visibility-btn"),
-    clearKeyBtn: $("clear-key-btn"),
-    testConnBtn: $("test-conn-btn"),
-    testConnStatus: $("test-conn-status"),
-    ollamaBox: $("ollama-models-box"),
-    ollamaList: $("ollama-models-list"),
-    refreshOllamaBtn: $("refresh-ollama-btn"),
-    ttsStatusPill: $("tts-status-pill"),
-    ttsEngine: $("tts-engine"),
-    ttsSpeed: $("tts-speed"),
-    ttsSpeedVal: $("tts-speed-val"),
-    ttsVoice: $("tts-voice"),
-    ttsVoiceSuggestions: $("tts-voice-suggestions"),
-    ttsBaseUrlField: $("tts-base-url-field"),
-    ttsBaseUrl: $("tts-base-url"),
-    ttsModelField: $("tts-model-field"),
-    ttsModel: $("tts-model"),
-    ttsApiKeyField: $("tts-api-key-field"),
-    ttsApiKey: $("tts-api-key"),
-    ttsApiKeyStatus: $("tts-api-key-status"),
-    detectTtsBtn: $("detect-tts-btn"),
-    testTtsBtn: $("test-tts-btn"),
-    testTtsStatus: $("test-tts-status"),
-    ttsHint: $("tts-hint"),
-    sttStatusPill: $("stt-status-pill"),
-    sttEngine: $("stt-engine"),
-    sttLanguage: $("stt-language"),
-    sttBaseUrlField: $("stt-base-url-field"),
-    sttBaseUrl: $("stt-base-url"),
-    sttModelField: $("stt-model-field"),
-    sttModel: $("stt-model"),
-    sttModelSuggestions: $("stt-model-suggestions"),
-    sttApiKeyField: $("stt-api-key-field"),
-    sttApiKey: $("stt-api-key"),
-    sttApiKeyStatus: $("stt-api-key-status"),
-    sttAutoSend: $("stt-auto-send"),
-    detectSttBtn: $("detect-stt-btn"),
-    testSttBtn: $("test-stt-btn"),
-    testSttStatus: $("test-stt-status"),
-    sttHint: $("stt-hint"),
-    settingTemp: $("setting-temperature"),
-    settingMaxTokens: $("setting-max-tokens"),
-    settingMaxSteps: $("setting-max-steps"),
-    settingSysPrompt: $("setting-system-prompt"),
-    configPathHint: $("config-path-hint"),
     confirmDialog: $("confirm-dialog"),
     confirmTitle: $("confirm-title"),
     confirmMessage: $("confirm-message"),
@@ -955,120 +880,7 @@
     }
   }
 
-  // Settings Modal (preserves saved API keys & per-provider unsaved drafts)
-  function captureCurrentDraft(pid) {
-    if (!pid || !state.config?.providers?.[pid]) return;
-    const prev = state.draftProviders[pid] || {};
-    const draft = {
-      base_url: els.providerBaseUrl.value.trim(),
-      model: els.providerModel.value.trim(),
-    };
-    const typedKey = els.providerApiKey.value.trim();
-    if (typedKey && state.revealedKeyFor !== pid) {
-      draft.api_key = typedKey;
-    } else if (state.revealedKeyFor === pid && typedKey) {
-      draft.api_key = typedKey;
-    } else if (prev.api_key) {
-      draft.api_key = prev.api_key;
-    }
-    state.draftProviders[pid] = draft;
-  }
-
-  function renderProviderOptions() {
-    els.activeProvider.replaceChildren();
-    for (const [pid, p] of Object.entries(state.config.providers)) {
-      const opt = document.createElement("option");
-      opt.value = pid;
-      const tags = [];
-      if (p.offline) tags.push("Offline");
-      else if (p.has_api_key) tags.push("Key saved");
-      opt.textContent = `${p.label || pid}${tags.length ? ` (${tags.join(", ")})` : ""}`;
-      els.activeProvider.appendChild(opt);
-    }
-  }
-
-  function populateProviderEditor(pid) {
-    const p = state.config.providers[pid];
-    if (!p) return;
-    const draft = state.draftProviders[pid] || {};
-    state.revealedKeyFor = null;
-
-    els.providerEditorTitle.textContent = p.label || pid;
-    els.providerModePill.textContent = p.offline ? "Offline Local" : "Cloud API";
-    els.providerBaseUrl.value = draft.base_url ?? p.base_url ?? "";
-    els.providerModel.value = draft.model ?? p.model ?? "";
-
-    // Model suggestions datalist
-    els.modelSuggestions.replaceChildren();
-    for (const m of MODEL_SUGGESTIONS[pid] || []) {
-      const opt = document.createElement("option");
-      opt.value = m;
-      els.modelSuggestions.appendChild(opt);
-    }
-
-    // API key status & draft handling
-    const isOllama = pid === "ollama";
-    els.apiKeyField.hidden = isOllama;
-    els.providerApiKey.type = "password";
-    els.toggleKeyVisBtn.textContent = "Show";
-    els.providerApiKey.value = draft.api_key || "";
-
-    if (p.has_api_key) {
-      els.apiKeyStatus.textContent = `Saved (${p.api_key_masked})`;
-      els.apiKeyStatus.className = "key-status-pill saved";
-      els.providerApiKey.placeholder = `Saved: ${p.api_key_masked} (leave blank to keep, or paste to replace)`;
-      els.apiKeyHint.textContent = "Your key is securely saved on disk. Leave the box blank to keep using it, or click Show to view it.";
-      els.clearKeyBtn.hidden = false;
-      els.toggleKeyVisBtn.hidden = false;
-    } else {
-      els.apiKeyStatus.textContent = draft.api_key ? "Unsaved key entered" : "Not set";
-      els.apiKeyStatus.className = "key-status-pill";
-      els.providerApiKey.placeholder = "Paste API key here";
-      els.apiKeyHint.textContent = "Keys are saved locally in config.json and persist across refreshes.";
-      els.clearKeyBtn.hidden = true;
-      els.toggleKeyVisBtn.hidden = !draft.api_key;
-    }
-
-    els.testConnStatus.textContent = "";
-    els.testConnStatus.className = "test-status";
-
-    els.ollamaBox.hidden = !isOllama;
-    if (isOllama) refreshOllamaModels();
-  }
-
-  async function refreshOllamaModels() {
-    els.ollamaList.textContent = "Checking local Ollama...";
-    try {
-      const data = await apiJson("/api/ollama/models");
-      els.ollamaList.replaceChildren();
-      if (!data.online) {
-        els.ollamaList.textContent = "Ollama not running on 127.0.0.1:11434. Start it with: ollama serve";
-        return;
-      }
-      if (!data.models || data.models.length === 0) {
-        els.ollamaList.textContent = "Ollama is running, but no models are installed yet.";
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      for (const m of data.models) {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "ollama-chip";
-        chip.textContent = `${m.name} (${m.size_gb} GB)`;
-        chip.addEventListener("click", () => {
-          els.providerModel.value = m.name;
-        });
-        frag.appendChild(chip);
-      }
-      els.ollamaList.appendChild(frag);
-    } catch {
-      els.ollamaList.textContent = "Could not reach Ollama.";
-    }
-  }
-
-  let currentEditorPid = null;
-
-  // Text-to-Speech (TTS) playback & settings helpers
+  // Text-to-Speech (TTS) playback helpers
   function stripMarkdownForSpeech(text) {
     return String(text || "")
       .replace(/```[\s\S]*?```/g, " Code block omitted. ")
@@ -1094,6 +906,10 @@
         // ignore
       }
       state.activeAudio = null;
+    }
+    if (state.activeAudioUrl) {
+      URL.revokeObjectURL(state.activeAudioUrl);
+      state.activeAudioUrl = null;
     }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -1137,18 +953,27 @@
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     state.activeAudio = audio;
+    state.activeAudioUrl = url;
     if (btn) {
       btn.textContent = "Stop";
       btn.classList.add("speaking");
       state.activeSpeakBtn = btn;
     }
     const cleanup = () => {
-      URL.revokeObjectURL(url);
+      if (state.activeAudioUrl === url) {
+        URL.revokeObjectURL(url);
+        state.activeAudioUrl = null;
+      }
       if (state.activeAudio === audio) stopSpeaking();
     };
     audio.onended = cleanup;
     audio.onerror = cleanup;
-    await audio.play();
+    try {
+      await audio.play();
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   async function speakText(text, btn = null) {
@@ -1178,111 +1003,6 @@
     } catch (err) {
       stopSpeaking();
       showToast(`TTS error: ${err.message}`, "err");
-    }
-  }
-
-  function updateTtsVoiceSuggestions(engine) {
-    const frag = document.createDocumentFragment();
-    let list = [];
-    if (engine === "browser" && "speechSynthesis" in window) {
-      list = window.speechSynthesis.getVoices().map((v) => v.name);
-    } else if (engine === "piper_http") {
-      list = state.ttsStatus?.piper_http?.voices || ["en_US-lessac-medium", "hi_IN-pratham-medium"];
-    } else if (engine === "piper_cli") {
-      list = ["en_US-lessac-medium", "en_GB-alan-medium", "hi_IN-pratham-medium"];
-    } else if (engine === "openai_compat") {
-      list = state.ttsStatus?.kokoro_http?.voices || ["af_heart", "af_bella", "am_adam", "alloy", "nova"];
-    } else if (engine === "gemini") {
-      list = state.ttsStatus?.gemini_voices || ["Kore", "Puck", "Aoede", "Charon", "Fenrir", "Leda", "Zephyr"];
-    }
-    for (const v of list.slice(0, 60)) {
-      const opt = document.createElement("option");
-      opt.value = v;
-      frag.appendChild(opt);
-    }
-    els.ttsVoiceSuggestions.replaceChildren(frag);
-  }
-
-  function syncTtsFieldsForEngine(engine, setDefaults = false) {
-    const isBrowser = engine === "browser";
-    const isPiperHttp = engine === "piper_http";
-    const isPiperCli = engine === "piper_cli";
-    const isOpenAiCompat = engine === "openai_compat";
-    const isGemini = engine === "gemini";
-
-    els.ttsBaseUrlField.hidden = isBrowser || isPiperCli;
-    els.ttsModelField.hidden = isBrowser || isPiperHttp;
-    els.ttsApiKeyField.hidden = !(isOpenAiCompat || isGemini);
-
-    const pillMap = {
-      browser: "Browser (0 MB)",
-      piper_http: "Offline HTTP",
-      piper_cli: "Offline CLI",
-      openai_compat: "OpenAI-Compat",
-      gemini: "Cloud API",
-    };
-    els.ttsStatusPill.textContent = pillMap[engine] || engine;
-
-    if (setDefaults) {
-      if (isPiperHttp) {
-        els.ttsBaseUrl.value = "http://127.0.0.1:5000";
-        els.ttsModel.value = "en_US-lessac-medium";
-      } else if (isPiperCli) {
-        els.ttsModel.value = "en_US-lessac-medium";
-      } else if (isOpenAiCompat) {
-        els.ttsBaseUrl.value = "http://127.0.0.1:8880/v1";
-        els.ttsModel.value = "kokoro";
-      } else if (isGemini) {
-        els.ttsBaseUrl.value = "https://generativelanguage.googleapis.com/v1beta";
-        els.ttsModel.value = "gemini-3.8-flash-lite-tts";
-      }
-    }
-
-    const hintMap = {
-      browser: "Zero download — uses your OS/browser built-in voices completely offline.",
-      piper_http: "Recommended offline (~60 MB voice, fast CPU): run ./setup-tts.sh (Linux) or setup-tts-windows.bat (Windows), then start with --start.",
-      piper_cli: "Runs Piper directly per reply without keeping a server running (slightly slower startup per message).",
-      openai_compat: "Works offline with Kokoro-82M (Kokoro-FastAPI on http://127.0.0.1:8880/v1) or cloud OpenAI (https://api.openai.com/v1).",
-      gemini: "Uses Gemini 3.8 Flash-Lite TTS and automatically reuses your saved Gemini API key.",
-    };
-    els.ttsHint.textContent = hintMap[engine] || "";
-    updateTtsVoiceSuggestions(engine);
-  }
-
-  function populateTtsEditor() {
-    const tts = state.config?.tts || { engine: "browser", speed: 1.0, voice: "" };
-    els.ttsEngine.value = tts.engine || "browser";
-    els.ttsSpeed.value = tts.speed ?? 1.0;
-    els.ttsSpeedVal.textContent = `${Number(tts.speed ?? 1.0).toFixed(2).replace(/\.00$/, ".0")}×`;
-    els.ttsVoice.value = tts.voice || "";
-    els.ttsBaseUrl.value = tts.base_url || "http://127.0.0.1:5000";
-    els.ttsModel.value = tts.model || "en_US-lessac-medium";
-    els.ttsApiKey.value = "";
-    els.ttsApiKeyStatus.textContent = tts.has_api_key
-      ? `(Saved: ${tts.api_key_masked})`
-      : "(optional — reuses saved Gemini/OpenAI key)";
-    els.testTtsStatus.textContent = "";
-    els.testTtsStatus.className = "test-status";
-    syncTtsFieldsForEngine(els.ttsEngine.value, false);
-  }
-
-  async function detectLocalTts() {
-    els.testTtsStatus.textContent = "Checking local TTS...";
-    els.testTtsStatus.className = "test-status";
-    try {
-      const data = await apiJson("/api/tts/status");
-      state.ttsStatus = data;
-      const parts = [];
-      parts.push(`Piper CLI: ${data.piper_cli?.installed ? "installed" : "not found"}`);
-      parts.push(`Piper HTTP (:5000): ${data.piper_http?.online ? "online" : "offline"}`);
-      parts.push(`Kokoro (:8880): ${data.kokoro_http?.online ? "online" : "offline"}`);
-      els.testTtsStatus.textContent = parts.join(" · ");
-      const anyUp = data.piper_cli?.installed || data.piper_http?.online || data.kokoro_http?.online;
-      els.testTtsStatus.className = `test-status ${anyUp ? "ok" : ""}`;
-      updateTtsVoiceSuggestions(els.ttsEngine.value);
-    } catch (err) {
-      els.testTtsStatus.textContent = err.message;
-      els.testTtsStatus.className = "test-status err";
     }
   }
 
@@ -1636,129 +1356,6 @@
     }
   }
 
-  function updateSttModelSuggestions(engine) {
-    const frag = document.createDocumentFragment();
-    let list = [];
-    if (engine === "whisper_http") {
-      list = state.sttStatus?.whisper_models || ["tiny.en", "base.en", "small.en", "tiny", "base", "small"];
-    } else if (engine === "openai_compat") {
-      list = ["gpt-4o-mini-transcribe", "whisper-1", "whisper-large-v3-turbo"];
-    } else if (engine === "gemini") {
-      list = state.sttStatus?.gemini_models || ["gemini-3.5-transcribe"];
-    }
-    for (const m of list) {
-      const opt = document.createElement("option");
-      opt.value = m;
-      frag.appendChild(opt);
-    }
-    els.sttModelSuggestions.replaceChildren(frag);
-  }
-
-  function syncSttFieldsForEngine(engine, setDefaults = false) {
-    const isBrowser = engine === "browser";
-    const isWhisper = engine === "whisper_http";
-    const isOpenAiCompat = engine === "openai_compat";
-    const isGemini = engine === "gemini";
-
-    els.sttBaseUrlField.hidden = isBrowser;
-    els.sttModelField.hidden = isBrowser;
-    els.sttApiKeyField.hidden = !(isOpenAiCompat || isGemini);
-
-    const pillMap = {
-      browser: "Browser (0 MB)",
-      whisper_http: "Offline HTTP",
-      openai_compat: "OpenAI-Compat",
-      gemini: "Cloud API",
-    };
-    els.sttStatusPill.textContent = pillMap[engine] || engine;
-
-    if (setDefaults) {
-      if (isWhisper) {
-        els.sttBaseUrl.value = "http://127.0.0.1:5001/v1";
-        els.sttModel.value = "base.en";
-      } else if (isOpenAiCompat) {
-        els.sttBaseUrl.value = "http://127.0.0.1:8080/v1";
-        els.sttModel.value = "whisper-1";
-      } else if (isGemini) {
-        els.sttBaseUrl.value = "https://generativelanguage.googleapis.com/v1beta";
-        els.sttModel.value = "gemini-3.5-transcribe";
-      }
-    }
-
-    const hintMap = {
-      browser: "Zero download — uses built-in Web Speech API (Chrome/Edge/Brave). On Firefox/Linux, pick Whisper HTTP or Gemini.",
-      whisper_http: "Recommended offline (~145 MB base.en, CPU int8, Silero VAD): run ./setup-stt.sh (Linux) or .\\setup-stt-windows.bat (Windows), then start with --start.",
-      openai_compat: "Works with whisper.cpp server, Groq, or OpenAI /v1/audio/transcriptions (reuses saved OpenAI key for api.openai.com).",
-      gemini: "Uses Gemini 3.5 Transcribe and automatically reuses your saved Gemini API key.",
-    };
-    els.sttHint.textContent = hintMap[engine] || "";
-    updateSttModelSuggestions(engine);
-  }
-
-  function populateSttEditor() {
-    const stt = state.config?.stt || { engine: "browser", language: "en", auto_send: false };
-    els.sttEngine.value = stt.engine || "browser";
-    els.sttLanguage.value = stt.language || "en";
-    els.sttBaseUrl.value = stt.base_url || "http://127.0.0.1:5001/v1";
-    els.sttModel.value = stt.model || "base.en";
-    els.sttAutoSend.checked = Boolean(stt.auto_send);
-    els.sttApiKey.value = "";
-    els.sttApiKeyStatus.textContent = stt.has_api_key
-      ? `(Saved: ${stt.api_key_masked})`
-      : "(optional — reuses saved Gemini/OpenAI key)";
-    els.testSttStatus.textContent = "";
-    els.testSttStatus.className = "test-status";
-    syncSttFieldsForEngine(els.sttEngine.value, false);
-  }
-
-  async function detectLocalStt() {
-    els.testSttStatus.textContent = "Checking local STT...";
-    els.testSttStatus.className = "test-status";
-    try {
-      const data = await apiJson("/api/stt/status");
-      state.sttStatus = data;
-      const parts = [
-        `Whisper venv: ${data.stt_venv?.installed ? "installed" : "not found"}`,
-        `Whisper HTTP (:5001): ${data.whisper_http?.online ? "online" : "offline"}`,
-        `Compat (:8080): ${data.openai_compat?.online ? "online" : "offline"}`,
-      ];
-      els.testSttStatus.textContent = parts.join(" · ");
-      const anyUp = data.stt_venv?.installed || data.whisper_http?.online || data.openai_compat?.online;
-      els.testSttStatus.className = `test-status ${anyUp ? "ok" : ""}`;
-      updateSttModelSuggestions(els.sttEngine.value);
-    } catch (err) {
-      els.testSttStatus.textContent = err.message;
-      els.testSttStatus.className = "test-status err";
-    }
-  }
-
-  async function testSttSettings() {
-    els.testSttBtn.disabled = true;
-    els.testSttStatus.textContent = "Testing STT...";
-    els.testSttStatus.className = "test-status";
-    try {
-      const payload = {
-        engine: els.sttEngine.value,
-        language: els.sttLanguage.value.trim(),
-        base_url: els.sttBaseUrl.value.trim(),
-        model: els.sttModel.value.trim(),
-      };
-      const typedKey = els.sttApiKey.value.trim();
-      if (typedKey) payload.api_key = typedKey;
-      const res = await apiJson("/api/stt/test", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      els.testSttStatus.textContent = res.message || (res.ok ? "Ready!" : "Not ready.");
-      els.testSttStatus.className = `test-status ${res.ok ? "ok" : "err"}`;
-    } catch (err) {
-      els.testSttStatus.textContent = err.message;
-      els.testSttStatus.className = "test-status err";
-    } finally {
-      els.testSttBtn.disabled = false;
-    }
-  }
-
   // Persistent Tasks panel helpers
   const ACTIVE_TASK_STATUSES = new Set(["waiting_approval", "in_progress", "blocked", "pending", "partial"]);
   const DONE_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
@@ -1899,184 +1496,14 @@
     if (open) loadTasks();
   }
 
-  async function openSettings() {
-    try {
-      state.config = await apiJson("/api/config");
-      updateProviderBadge();
-    } catch (err) {
-      if (!state.config) {
-        showToast(`Failed to read settings: ${err.message}`, "err");
-        return;
-      }
-      showToast("Showing cached settings (refresh failed).", "err");
-    }
-    state.draftProviders = {};
-    renderProviderOptions();
-    currentEditorPid = state.config.active_provider;
-    els.activeProvider.value = currentEditorPid;
-    els.executionMode.value = state.config.execution_mode || "ask";
-    els.workspaceDir.value = state.config.workspace_dir || "";
-    els.settingTemp.value = state.config.temperature ?? 0.3;
-    els.settingMaxTokens.value = state.config.max_tokens ?? 2048;
-    els.settingMaxSteps.value = state.config.max_steps ?? 8;
-    els.settingSysPrompt.value = state.config.system_prompt || "";
-    els.configPathHint.textContent = state.config.config_path
-      ? `Settings & API keys saved locally in: ${state.config.config_path}`
-      : "";
-    populateProviderEditor(currentEditorPid);
-    populateTtsEditor();
-    populateSttEditor();
-    els.settingsDialog.showModal();
-  }
-
   function closeMobileSidebar() {
     els.shell.classList.remove("mobile-sidebar-open");
     els.mobileBackdrop.hidden = true;
   }
 
   // Event Wiring
-  els.activeProvider.addEventListener("change", (e) => {
-    captureCurrentDraft(currentEditorPid);
-    currentEditorPid = e.target.value;
-    populateProviderEditor(currentEditorPid);
-  });
-
-  els.toggleKeyVisBtn.addEventListener("click", async () => {
-    const pid = currentEditorPid;
-    if (els.providerApiKey.type === "text") {
-      els.providerApiKey.type = "password";
-      els.toggleKeyVisBtn.textContent = "Show";
-      return;
-    }
-    if (!els.providerApiKey.value && state.config.providers?.[pid]?.has_api_key) {
-      try {
-        const res = await apiJson("/api/config/reveal", {
-          method: "POST",
-          body: JSON.stringify({ provider_id: pid }),
-        });
-        els.providerApiKey.value = res.api_key || "";
-        state.revealedKeyFor = pid;
-      } catch (err) {
-        els.apiKeyHint.textContent = `Could not reveal key: ${err.message}`;
-        return;
-      }
-    }
-    els.providerApiKey.type = "text";
-    els.toggleKeyVisBtn.textContent = "Hide";
-  });
-
-  els.providerApiKey.addEventListener("input", () => {
-    const pid = currentEditorPid;
-    const hasSaved = Boolean(state.config?.providers?.[pid]?.has_api_key);
-    els.toggleKeyVisBtn.hidden = !hasSaved && !els.providerApiKey.value;
-  });
-
-  els.clearKeyBtn.addEventListener("click", async () => {
-    const pid = currentEditorPid;
-    state.config = await apiJson("/api/config", {
-      method: "POST",
-      body: JSON.stringify({ providers: { [pid]: { clear_api_key: true } } }),
-    });
-    if (state.draftProviders[pid]) delete state.draftProviders[pid].api_key;
-    state.revealedKeyFor = null;
-    renderProviderOptions();
-    els.activeProvider.value = pid;
-    populateProviderEditor(pid);
-    els.apiKeyHint.textContent = "Saved API key removed.";
-    updateProviderBadge();
-  });
-
-  els.testConnBtn.addEventListener("click", async () => {
-    const pid = currentEditorPid;
-    els.testConnBtn.disabled = true;
-    els.testConnStatus.textContent = "Testing...";
-    els.testConnStatus.className = "test-status";
-    try {
-      const payload = {
-        provider_id: pid,
-        base_url: els.providerBaseUrl.value.trim(),
-        model: els.providerModel.value.trim(),
-      };
-      const typedKey = els.providerApiKey.value.trim();
-      if (typedKey) payload.api_key = typedKey;
-      const res = await apiJson("/api/config/test", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      els.testConnStatus.textContent = res.message || (res.ok ? "Connected!" : "Failed.");
-      els.testConnStatus.className = `test-status ${res.ok ? "ok" : "err"}`;
-    } catch (err) {
-      els.testConnStatus.textContent = err.message;
-      els.testConnStatus.className = "test-status err";
-    } finally {
-      els.testConnBtn.disabled = false;
-    }
-  });
-
-  els.refreshOllamaBtn.addEventListener("click", refreshOllamaModels);
-  els.openSettingsBtn.addEventListener("click", openSettings);
-  els.providerBadge.addEventListener("click", openSettings);
-  els.closeSettingsBtn.addEventListener("click", () => els.settingsDialog.close());
-  els.cancelSettingsBtn.addEventListener("click", () => els.settingsDialog.close());
-
-  els.ttsEngine.addEventListener("change", (e) => {
-    syncTtsFieldsForEngine(e.target.value, true);
-  });
-
-  els.ttsSpeed.addEventListener("input", () => {
-    els.ttsSpeedVal.textContent = `${Number(els.ttsSpeed.value).toFixed(2).replace(/\.00$/, ".0")}×`;
-  });
-
-  els.detectTtsBtn.addEventListener("click", detectLocalTts);
-
-  els.testTtsBtn.addEventListener("click", async () => {
-    stopSpeaking();
-    const engine = els.ttsEngine.value;
-    const speed = Number(els.ttsSpeed.value || 1.0);
-    const voice = els.ttsVoice.value.trim();
-    const sample = "Hello from LocalDesk AI! Your voice model is ready.";
-    if (engine === "browser") {
-      els.testTtsStatus.textContent = "Playing browser voice...";
-      els.testTtsStatus.className = "test-status ok";
-      speakWithBrowser(sample, voice, speed, null);
-      return;
-    }
-    els.testTtsBtn.disabled = true;
-    els.testTtsStatus.textContent = "Generating audio...";
-    els.testTtsStatus.className = "test-status";
-    try {
-      const payload = {
-        engine,
-        voice,
-        speed,
-        base_url: els.ttsBaseUrl.value.trim(),
-        model: els.ttsModel.value.trim(),
-        text: sample,
-      };
-      const typedKey = els.ttsApiKey.value.trim();
-      if (typedKey) payload.api_key = typedKey;
-      const res = await fetch("/api/tts/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
-      }
-      const blob = await res.blob();
-      els.testTtsStatus.textContent = "Playing test audio...";
-      els.testTtsStatus.className = "test-status ok";
-      await playAudioBlob(blob, null);
-    } catch (err) {
-      els.testTtsStatus.textContent = err.message;
-      els.testTtsStatus.className = "test-status err";
-    } finally {
-      els.testTtsBtn.disabled = false;
-    }
-  });
-
   els.autoSpeakToggle.addEventListener("change", async () => {
+    const prev = !els.autoSpeakToggle.checked;
     try {
       state.config = await apiJson("/api/config", {
         method: "POST",
@@ -2084,71 +1511,12 @@
       });
       showToast(els.autoSpeakToggle.checked ? "Auto-Speak enabled." : "Auto-Speak turned off.");
     } catch (err) {
+      els.autoSpeakToggle.checked = prev;
       showToast(`Could not save Voice toggle: ${err.message}`, "err");
     }
   });
 
-  els.settingsForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    captureCurrentDraft(currentEditorPid);
-    const ttsPayload = {
-      engine: els.ttsEngine.value,
-      auto_speak: Boolean(els.autoSpeakToggle?.checked),
-      speed: Number(els.ttsSpeed.value || 1.0),
-      voice: els.ttsVoice.value.trim(),
-      base_url: els.ttsBaseUrl.value.trim(),
-      model: els.ttsModel.value.trim(),
-    };
-    const newTtsKey = els.ttsApiKey.value.trim();
-    if (newTtsKey) ttsPayload.api_key = newTtsKey;
-
-    const sttPayload = {
-      engine: els.sttEngine.value,
-      language: els.sttLanguage.value.trim() || "en",
-      auto_send: Boolean(els.sttAutoSend.checked),
-      base_url: els.sttBaseUrl.value.trim(),
-      model: els.sttModel.value.trim(),
-    };
-    const newSttKey = els.sttApiKey.value.trim();
-    if (newSttKey) sttPayload.api_key = newSttKey;
-
-    const payload = {
-      active_provider: currentEditorPid,
-      execution_mode: els.executionMode.value,
-      workspace_dir: els.workspaceDir.value.trim(),
-      temperature: Number(els.settingTemp.value || 0.3),
-      max_tokens: Number(els.settingMaxTokens.value || 2048),
-      max_steps: Number(els.settingMaxSteps.value || 8),
-      system_prompt: els.settingSysPrompt.value,
-      providers: {},
-      tts: ttsPayload,
-      stt: sttPayload,
-    };
-    for (const [pid, draft] of Object.entries(state.draftProviders)) {
-      payload.providers[pid] = { ...draft };
-    }
-    try {
-      state.config = await apiJson("/api/config", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      state.draftProviders = {};
-      state.revealedKeyFor = null;
-      updateProviderBadge();
-      els.settingsDialog.close();
-      showToast("Settings, API keys, TTS & STT saved.");
-    } catch (err) {
-      els.testConnStatus.textContent = `Save failed: ${err.message}`;
-      els.testConnStatus.className = "test-status err";
-    }
-  });
-
   els.micBtn.addEventListener("click", toggleVoiceInput);
-  els.sttEngine.addEventListener("change", (e) => {
-    syncSttFieldsForEngine(e.target.value, true);
-  });
-  els.detectSttBtn.addEventListener("click", detectLocalStt);
-  els.testSttBtn.addEventListener("click", testSttSettings);
 
   els.tasksToggleBtn.addEventListener("click", () => {
     setTasksPanelOpen(els.tasksPanel.hidden);
@@ -2219,6 +1587,7 @@
   els.promptInput.addEventListener("input", resizePromptInput);
 
   document.addEventListener("keydown", (e) => {
+    if (e.repeat || e.ctrlKey || e.metaKey || document.querySelector("dialog[open]")) return;
     if (e.altKey && e.key.toLowerCase() === "n") {
       e.preventDefault();
       createNewChat();
@@ -2231,6 +1600,11 @@
   for (const btn of document.querySelectorAll(".quick-btn")) {
     btn.addEventListener("click", () => sendChat(btn.dataset.prompt || ""));
   }
+
+  window.addEventListener("pageshow", (ev) => {
+    if (ev.persisted) loadConfig();
+  });
+  window.addEventListener("pagehide", stopSpeaking);
 
   // Parallel initial load
   Promise.all([loadConfig(), loadConversations(), loadTasks(), loadHealth()]);

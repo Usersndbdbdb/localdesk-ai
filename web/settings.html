@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Configure AI providers, API keys, local Ollama models, TTS, and Whisper STT for LocalDesk AI.">
+  <title>Settings &amp; API Keys — LocalDesk AI</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='6' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/settings.js" defer></script>
+</head>
+<body class="settings-body">
+  <header class="settings-topbar">
+    <div class="settings-topbar-inner">
+      <div class="settings-topbar-left">
+        <a href="/" class="btn btn-ghost btn-sm settings-link">← Back to Chat</a>
+        <div class="settings-brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <h1>Settings &amp; API Keys</h1>
+        </div>
+      </div>
+
+      <nav class="settings-nav" aria-label="Settings sections">
+        <a href="#provider" class="settings-nav-link" aria-current="location">Providers &amp; Keys</a>
+        <a href="#tts" class="settings-nav-link">Voice Output (TTS)</a>
+        <a href="#stt" class="settings-nav-link">Voice Input (STT)</a>
+        <a href="#advanced" class="settings-nav-link">Advanced</a>
+      </nav>
+
+      <div class="settings-topbar-right">
+        <button type="submit" form="settings-form" id="top-save-btn" class="btn btn-primary btn-sm">Save Settings</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="settings-main">
+    <div id="settings-banner" class="settings-banner" role="alert" hidden></div>
+
+    <form id="settings-form" class="settings-container">
+      <!-- Section 1: Providers & API Keys -->
+      <section id="provider" class="settings-section" aria-labelledby="sec-provider-title">
+        <div class="settings-section-head">
+          <div>
+            <h2 id="sec-provider-title">Model Providers &amp; API Keys</h2>
+            <p class="hint">Connect offline Ollama / LM Studio models or paste cloud API keys (stored locally on your PC).</p>
+          </div>
+          <span class="pill" id="provider-mode-pill">Offline Local</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="active-provider">Active AI Provider</label>
+            <select id="active-provider" name="active_provider"></select>
+          </div>
+
+          <div class="field">
+            <label for="execution-mode">Work / Tool Execution Mode</label>
+            <select id="execution-mode" name="execution_mode">
+              <option value="ask">Ask Before Running (Safe)</option>
+              <option value="auto">Auto-Run All Tools</option>
+            </select>
+          </div>
+
+          <div class="field field-full">
+            <label for="workspace-dir">Workspace Directory (where AI reads, writes, and runs commands)</label>
+            <input type="text" id="workspace-dir" name="workspace_dir" placeholder="/home/user or E:\localdesk-ai" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="provider-card" id="provider-editor">
+          <div class="provider-card-head">
+            <strong id="provider-editor-title">Provider Settings</strong>
+            <span class="pill" id="provider-active-pill">Active</span>
+          </div>
+
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="provider-base-url">Base URL</label>
+              <input type="url" id="provider-base-url" name="provider_base_url" placeholder="http://127.0.0.1:11434" spellcheck="false" autocomplete="off" autocapitalize="none">
+            </div>
+
+            <div class="field field-full">
+              <label for="provider-model">Model Name</label>
+              <input type="text" id="provider-model" name="provider_model" placeholder="shuma-qwen3:8b or qwen2.5:3b" list="model-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
+              <datalist id="model-suggestions"></datalist>
+            </div>
+
+            <div class="field field-full" id="api-key-field">
+              <div class="key-label-row">
+                <label for="provider-api-key">API Key</label>
+                <span class="key-status-pill" id="api-key-status">Not set</span>
+              </div>
+              <div class="key-input-row">
+                <input
+                  type="password"
+                  id="provider-api-key"
+                  name="provider_api_key"
+                  placeholder="Paste API key and click Save Settings"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                  aria-describedby="api-key-hint"
+                >
+                <button type="button" id="toggle-key-visibility-btn" class="btn btn-ghost btn-sm" aria-pressed="false" aria-label="Show saved API key">
+                  Show
+                </button>
+                <button type="button" id="clear-key-btn" class="btn btn-danger-ghost btn-sm" hidden>
+                  Remove
+                </button>
+              </div>
+              <small class="hint" id="api-key-hint">Keys are stored locally on your PC and stay saved after refresh.</small>
+            </div>
+          </div>
+
+          <div class="test-row">
+            <button type="button" id="test-conn-btn" class="btn btn-ghost btn-sm">Test Connection</button>
+            <span id="test-conn-status" class="test-status" role="status"></span>
+          </div>
+
+          <div id="ollama-models-box" class="ollama-box" hidden>
+            <div class="ollama-head">
+              <span>Detected Local Ollama Models</span>
+              <button type="button" id="refresh-ollama-btn" class="btn btn-ghost btn-sm">Refresh</button>
+            </div>
+            <div id="ollama-models-list" class="ollama-list"></div>
+            <p class="hint">
+              Tip for 12 GB RAM PC: <code>ollama pull qwen2.5:3b</code> (~2 GB), <code>ollama pull llama3.2:3b</code> (~2 GB), or <code>ollama pull qwen2.5-coder:7b</code> (~4.7 GB).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Voice Output (TTS) -->
+      <section id="tts" class="settings-section" aria-labelledby="sec-tts-title">
+        <div class="settings-section-head">
+          <div>
+            <h2 id="sec-tts-title">Voice Output / Text-to-Speech (TTS)</h2>
+            <p class="hint">Let Shuma read replies aloud using local Indus/Piper TTS, Kokoro, Gemini 3.8 TTS, or browser voices.</p>
+          </div>
+          <span class="pill" id="tts-status-pill">Browser (0 MB)</span>
+        </div>
+
+        <div class="provider-card" id="tts-editor">
+          <div class="form-grid">
+            <div class="field">
+              <label for="tts-engine">TTS Engine</label>
+              <select id="tts-engine" name="tts_engine">
+                <option value="browser">Browser Built-in (0 MB, Instant Offline)</option>
+                <option value="piper_http">Piper / Indus HTTP Server (Recommended Offline, port 5000)</option>
+                <option value="piper_cli">Piper CLI (Offline, No Server)</option>
+                <option value="openai_compat">Kokoro / OpenAI-Compatible TTS</option>
+                <option value="gemini">Google Gemini 3.8 TTS (API Key)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="tts-speed">Speed: <strong id="tts-speed-val">1.0×</strong></label>
+              <input type="range" id="tts-speed" name="tts_speed" min="0.7" max="1.5" step="0.05" value="1.0">
+            </div>
+
+            <div class="field field-full">
+              <label for="tts-voice">Voice Name</label>
+              <input type="text" id="tts-voice" name="tts_voice" placeholder="Leave blank for default voice" list="tts-voice-suggestions" spellcheck="false" autocomplete="off">
+              <datalist id="tts-voice-suggestions"></datalist>
+            </div>
+
+            <div class="field field-full" id="tts-base-url-field" hidden>
+              <label for="tts-base-url">TTS Server Base URL</label>
+              <input type="url" id="tts-base-url" name="tts_base_url" placeholder="http://127.0.0.1:5000" spellcheck="false" autocomplete="off" autocapitalize="none">
+            </div>
+
+            <div class="field field-full" id="tts-model-field" hidden>
+              <label for="tts-model">TTS Model</label>
+              <input type="text" id="tts-model" name="tts_model" placeholder="en_US-lessac-medium" spellcheck="false" autocomplete="off" autocapitalize="none">
+            </div>
+
+            <div class="field field-full" id="tts-api-key-field" hidden>
+              <label for="tts-api-key">TTS API Key <small id="tts-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></label>
+              <input type="password" id="tts-api-key" name="tts_api_key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
+            </div>
+
+            <div class="field field-full">
+              <div class="checkbox-row">
+                <input type="checkbox" id="tts-auto-speak" name="tts_auto_speak">
+                <label for="tts-auto-speak">Auto-speak assistant replies aloud</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="test-row">
+            <button type="button" id="detect-tts-btn" class="btn btn-ghost btn-sm">Detect Local TTS</button>
+            <button type="button" id="test-tts-btn" class="btn btn-ghost btn-sm">Test Voice</button>
+            <span id="test-tts-status" class="test-status" role="status"></span>
+          </div>
+
+          <p class="hint" id="tts-hint">
+            Use Indus Pocket TTS via <code>python indus_tts_server.py --model-dir "..." --digits en</code> or Piper via <code>./setup-tts.sh --start</code> / <code>.\setup-tts-windows.bat --start</code>.
+          </p>
+        </div>
+      </section>
+
+      <!-- Section 3: Voice Input (STT) -->
+      <section id="stt" class="settings-section" aria-labelledby="sec-stt-title">
+        <div class="settings-section-head">
+          <div>
+            <h2 id="sec-stt-title">Voice Input / Speech-to-Text (STT)</h2>
+            <p class="hint">Let Shuma hear your microphone using offline <strong>Whisper HTTP Server</strong> (port 5001), Gemini 3.5 Transcribe, or browser speech recognition.</p>
+          </div>
+          <span class="pill" id="stt-status-pill">Browser (0 MB)</span>
+        </div>
+
+        <div class="provider-card" id="stt-editor">
+          <div class="form-grid">
+            <div class="field">
+              <label for="stt-engine">STT Engine</label>
+              <select id="stt-engine" name="stt_engine">
+                <option value="browser">Browser Built-in (0 MB, Chrome/Edge)</option>
+                <option value="whisper_http">Whisper HTTP Server (Offline — faster-whisper, port 5001)</option>
+                <option value="openai_compat">whisper.cpp / OpenAI-Compatible STT</option>
+                <option value="gemini">Google Gemini 3.5 Transcribe (API Key)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="stt-language">Language (e.g. en, hi, auto)</label>
+              <input type="text" id="stt-language" name="stt_language" value="en" list="stt-lang-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
+              <datalist id="stt-lang-suggestions">
+                <option value="en"></option>
+                <option value="en-IN"></option>
+                <option value="en-US"></option>
+                <option value="hi"></option>
+                <option value="hi-IN"></option>
+                <option value="auto"></option>
+              </datalist>
+            </div>
+
+            <div class="field field-full" id="stt-base-url-field" hidden>
+              <label for="stt-base-url">STT Server Base URL</label>
+              <input type="url" id="stt-base-url" name="stt_base_url" placeholder="http://127.0.0.1:5001/v1" spellcheck="false" autocomplete="off" autocapitalize="none">
+            </div>
+
+            <div class="field field-full" id="stt-model-field" hidden>
+              <label for="stt-model">STT Model</label>
+              <input type="text" id="stt-model" name="stt_model" placeholder="base.en" list="stt-model-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
+              <datalist id="stt-model-suggestions"></datalist>
+            </div>
+
+            <div class="field field-full" id="stt-api-key-field" hidden>
+              <label for="stt-api-key">STT API Key <small id="stt-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></label>
+              <input type="password" id="stt-api-key" name="stt_api_key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
+            </div>
+
+            <div class="field field-full">
+              <div class="checkbox-row">
+                <input type="checkbox" id="stt-auto-send" name="stt_auto_send">
+                <label for="stt-auto-send">Auto-send message immediately after speaking</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="test-row">
+            <button type="button" id="detect-stt-btn" class="btn btn-ghost btn-sm">Detect Local STT</button>
+            <button type="button" id="test-stt-btn" class="btn btn-ghost btn-sm">Test STT</button>
+            <span id="test-stt-status" class="test-status" role="status"></span>
+          </div>
+
+          <p class="hint" id="stt-hint">
+            Start offline faster-whisper on port 5001: <code>./setup-stt.sh --start</code> (Linux) or <code>.\setup-stt-windows.bat --start</code> (Windows PowerShell).
+          </p>
+        </div>
+      </section>
+
+      <!-- Section 4: Advanced -->
+      <section id="advanced" class="settings-section" aria-labelledby="sec-adv-title">
+        <div class="settings-section-head">
+          <div>
+            <h2 id="sec-adv-title">Advanced Agent Settings</h2>
+            <p class="hint">Tune generation temperature, output length, max tool steps per turn, and system prompt.</p>
+          </div>
+        </div>
+
+        <div class="provider-card">
+          <div class="form-grid">
+            <div class="field">
+              <label for="setting-temperature">Temperature (0.0 – 2.0)</label>
+              <input type="number" id="setting-temperature" name="temperature" min="0" max="2" step="0.1" value="0.3">
+            </div>
+
+            <div class="field">
+              <label for="setting-max-tokens">Max Output Tokens</label>
+              <input type="number" id="setting-max-tokens" name="max_tokens" min="64" max="32768" step="64" value="2048">
+            </div>
+
+            <div class="field field-full">
+              <label for="setting-max-steps">Max Tool Steps per Turn (1 – 50)</label>
+              <input type="number" id="setting-max-steps" name="max_steps" min="1" max="50" step="1" value="8">
+            </div>
+
+            <div class="field field-full">
+              <label for="setting-system-prompt">System Prompt</label>
+              <textarea id="setting-system-prompt" name="system_prompt" rows="5"></textarea>
+            </div>
+          </div>
+
+          <p class="hint config-path-hint" id="config-path-hint"></p>
+        </div>
+      </section>
+
+      <div class="settings-savebar">
+        <span id="save-status" class="test-status" role="status"></span>
+        <div class="spacer"></div>
+        <a href="/" class="btn btn-ghost settings-link">Back to Chat</a>
+        <button type="submit" id="save-settings-btn" class="btn btn-primary">Save Settings</button>
+      </div>
+    </form>
+  </main>
+
+  <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
+  <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

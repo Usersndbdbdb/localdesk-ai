@@ -260,14 +260,29 @@ class LocalDeskTests(unittest.TestCase):
         self.assertIn("hello.txt", l_res)
 
     def test_static_gzip_and_etag_304(self):
+        import gzip as _gzip
+
         with self._req("/", headers={"Accept-Encoding": "gzip"}) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
             etag = resp.headers.get("ETag")
             self.assertTrue(etag)
+            home_html = _gzip.decompress(resp.read()).decode("utf-8")
+            self.assertIn('href="/settings"', home_html)
+            self.assertNotIn('id="settings-dialog"', home_html)
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._req("/", headers={"If-None-Match": etag})
         self.assertEqual(ctx.exception.code, 304)
+
+        with self._req("/settings", headers={"Accept-Encoding": "gzip"}) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+            s_html = _gzip.decompress(resp.read()).decode("utf-8")
+            self.assertIn('value="whisper_http"', s_html)
+            self.assertIn("Whisper HTTP Server", s_html)
+        with self._req("/settings.js") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("javascript", resp.headers.get("Content-Type", ""))
 
     def test_http_ui_and_openai_tool_loop(self):
         with self._req(

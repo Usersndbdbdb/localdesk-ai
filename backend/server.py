@@ -146,8 +146,13 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html", "/style.css", "/app.js"):
-            self._serve_static("index.html" if path == "/" else path)
+        if path in ("/", "/index.html", "/settings", "/settings.html", "/style.css", "/app.js", "/settings.js"):
+            if path == "/":
+                self._serve_static("index.html")
+            elif path == "/settings":
+                self._serve_static("settings.html")
+            else:
+                self._serve_static(path)
             return
 
         if path == "/api/health":

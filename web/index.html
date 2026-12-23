@@ -36,9 +36,9 @@
       <div class="sidebar-footer">
         <div class="ram-pill" id="ram-pill" title="System RAM Status">Checking PC...</div>
         <div class="sidebar-footer-row">
-          <button type="button" id="open-settings-btn" class="btn btn-ghost btn-sm btn-flex">
+          <a href="/settings" id="open-settings-btn" class="btn btn-ghost btn-sm btn-flex settings-link">
             Settings &amp; API Keys
-          </button>
+          </a>
           <button type="button" id="clear-all-btn" class="btn btn-danger-ghost btn-sm" title="Delete all conversations" aria-label="Clear all chats">
             Clear All
           </button>
@@ -59,9 +59,9 @@
           <h1 class="chat-title" id="chat-title">New Chat</h1>
         </div>
         <div class="topbar-right">
-          <button type="button" id="provider-badge" class="status-badge" title="Click to change provider or API key">
+          <a href="/settings" id="provider-badge" class="status-badge settings-link" title="Open Settings & API Keys page">
             Loading...
-          </button>
+          </a>
           <label class="toggle-chip" title="Allow AI to inspect files and run commands on your PC">
             <input type="checkbox" id="tools-toggle" checked>
             <span>Tools</span>
@@ -104,7 +104,7 @@
             <button type="button" class="quick-btn" data-prompt="Write a small Python script to organize files by extension in a folder.">File-organizer script</button>
           </div>
           <p class="empty-hint" id="empty-key-hint" hidden>
-            No API key saved for the active cloud provider yet — click <strong>Settings &amp; API Keys</strong> to add one or switch to offline Ollama.
+            No API key saved for the active cloud provider yet — open <a href="/settings#provider">Settings &amp; API Keys</a> to add one or switch to offline Ollama.
           </p>
         </div>
       </section>
@@ -137,252 +137,6 @@
       </form>
     </main>
   </div>
-
-  <!-- Settings & API Keys Modal -->
-  <dialog id="settings-dialog" aria-labelledby="settings-title" closedby="any">
-    <div class="dialog-header">
-      <h1 id="settings-title">Settings &amp; Model Providers</h1>
-      <button type="button" id="close-settings-btn" class="btn btn-ghost btn-sm" aria-label="Close settings">Close</button>
-    </div>
-
-    <form id="settings-form" class="dialog-body scroller">
-      <div class="form-grid">
-        <label class="field">
-          <span>Active AI Provider</span>
-          <select id="active-provider" autofocus></select>
-        </label>
-
-        <label class="field">
-          <span>Work / Tool Execution Mode</span>
-          <select id="execution-mode">
-            <option value="ask">Ask Before Running (Safe)</option>
-            <option value="auto">Auto-Run All Tools</option>
-          </select>
-        </label>
-
-        <label class="field field-full">
-          <span>Workspace Directory (where AI reads/writes/runs commands)</span>
-          <input type="text" id="workspace-dir" placeholder="/home/user or C:\Users\you" spellcheck="false">
-        </label>
-      </div>
-
-      <hr class="divider">
-
-      <div class="provider-card" id="provider-editor">
-        <div class="provider-card-head">
-          <strong id="provider-editor-title">Provider Settings</strong>
-          <span class="pill" id="provider-mode-pill">Offline</span>
-        </div>
-
-        <div class="form-grid">
-          <label class="field field-full">
-            <span>Base URL</span>
-            <input type="url" id="provider-base-url" placeholder="http://127.0.0.1:11434" spellcheck="false" autocomplete="off">
-          </label>
-
-          <label class="field field-full">
-            <span>Model Name</span>
-            <input type="text" id="provider-model" placeholder="qwen2.5:3b" list="model-suggestions" spellcheck="false" autocomplete="off">
-            <datalist id="model-suggestions"></datalist>
-          </label>
-
-          <div class="field field-full" id="api-key-field">
-            <div class="key-label-row">
-              <label for="provider-api-key">API Key</label>
-              <span class="key-status-pill" id="api-key-status">Not set</span>
-            </div>
-            <div class="key-input-row">
-              <input
-                type="password"
-                id="provider-api-key"
-                placeholder="Paste API key and click Save Settings"
-                autocomplete="new-password"
-                spellcheck="false"
-              >
-              <button type="button" id="toggle-key-visibility-btn" class="btn btn-ghost btn-sm" aria-label="Show saved API key">
-                Show
-              </button>
-              <button type="button" id="clear-key-btn" class="btn btn-danger-ghost btn-sm" hidden>
-                Remove
-              </button>
-            </div>
-            <small class="hint" id="api-key-hint">Keys are stored locally on your PC and stay saved after refresh.</small>
-          </div>
-        </div>
-
-        <div class="test-row">
-          <button type="button" id="test-conn-btn" class="btn btn-ghost btn-sm">Test Connection</button>
-          <span id="test-conn-status" class="test-status" role="status"></span>
-        </div>
-
-        <div id="ollama-models-box" class="ollama-box" hidden>
-          <div class="ollama-head">
-            <span>Detected Local Ollama Models</span>
-            <button type="button" id="refresh-ollama-btn" class="btn btn-ghost btn-sm">Refresh</button>
-          </div>
-          <div id="ollama-models-list" class="ollama-list"></div>
-          <p class="hint">
-            Tip for 12 GB RAM PC: <code>ollama pull qwen2.5:3b</code> (~2 GB), <code>ollama pull llama3.2:3b</code> (~2 GB), or <code>ollama pull qwen2.5-coder:7b</code> (~4.7 GB).
-          </p>
-        </div>
-      </div>
-
-      <hr class="divider">
-
-      <div class="provider-card" id="tts-editor">
-        <div class="provider-card-head">
-          <strong>Voice / Text-to-Speech (TTS)</strong>
-          <span class="pill" id="tts-status-pill">Browser Built-in</span>
-        </div>
-
-        <div class="form-grid">
-          <label class="field">
-            <span>TTS Engine</span>
-            <select id="tts-engine">
-              <option value="browser">Browser Built-in (0 MB, Instant Offline)</option>
-              <option value="piper_http">Piper HTTP Server (Recommended Offline)</option>
-              <option value="piper_cli">Piper CLI (Offline, No Server)</option>
-              <option value="openai_compat">Kokoro / OpenAI-Compatible TTS</option>
-              <option value="gemini">Google Gemini 3.8 TTS (API Key)</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span>Speed: <strong id="tts-speed-val">1.0×</strong></span>
-            <input type="range" id="tts-speed" min="0.7" max="1.5" step="0.05" value="1.0">
-          </label>
-
-          <label class="field field-full">
-            <span>Voice Name</span>
-            <input type="text" id="tts-voice" placeholder="Leave blank for default voice" list="tts-voice-suggestions" spellcheck="false" autocomplete="off">
-            <datalist id="tts-voice-suggestions"></datalist>
-          </label>
-
-          <label class="field field-full" id="tts-base-url-field" hidden>
-            <span>TTS Server Base URL</span>
-            <input type="url" id="tts-base-url" placeholder="http://127.0.0.1:5000" spellcheck="false" autocomplete="off">
-          </label>
-
-          <label class="field field-full" id="tts-model-field" hidden>
-            <span>TTS Model</span>
-            <input type="text" id="tts-model" placeholder="en_US-lessac-medium" spellcheck="false" autocomplete="off">
-          </label>
-
-          <label class="field field-full" id="tts-api-key-field" hidden>
-            <span>TTS API Key <small id="tts-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></span>
-            <input type="password" id="tts-api-key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
-          </label>
-        </div>
-
-        <div class="test-row">
-          <button type="button" id="detect-tts-btn" class="btn btn-ghost btn-sm">Detect Local TTS</button>
-          <button type="button" id="test-tts-btn" class="btn btn-ghost btn-sm">Test Voice</button>
-          <span id="test-tts-status" class="test-status" role="status"></span>
-        </div>
-
-        <p class="hint" id="tts-hint">
-          Offline Piper setup (~60 MB voice, fast on 12 GB RAM CPU): <code>./setup-tts.sh</code> (Linux) or <code>setup-tts-windows.bat</code> (Windows).
-        </p>
-      </div>
-
-      <hr class="divider">
-
-      <div class="provider-card" id="stt-editor">
-        <div class="provider-card-head">
-          <strong>Voice Input / Speech-to-Text (STT)</strong>
-          <span class="pill" id="stt-status-pill">Browser (0 MB)</span>
-        </div>
-
-        <div class="form-grid">
-          <div class="field">
-            <label for="stt-engine">STT Engine</label>
-            <select id="stt-engine" name="stt_engine">
-              <option value="browser">Browser Built-in (0 MB, Chrome/Edge/Brave)</option>
-              <option value="whisper_http">Whisper HTTP Server (Recommended Offline)</option>
-              <option value="openai_compat">whisper.cpp / OpenAI-Compatible STT</option>
-              <option value="gemini">Google Gemini 3.5 Transcribe (API Key)</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="stt-language">Language (e.g. en, hi, auto)</label>
-            <input type="text" id="stt-language" name="stt_language" value="en" list="stt-lang-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
-            <datalist id="stt-lang-suggestions">
-              <option value="en"></option>
-              <option value="en-IN"></option>
-              <option value="en-US"></option>
-              <option value="hi"></option>
-              <option value="hi-IN"></option>
-              <option value="auto"></option>
-            </datalist>
-          </div>
-
-          <div class="field field-full" id="stt-base-url-field" hidden>
-            <label for="stt-base-url">STT Server Base URL</label>
-            <input type="url" id="stt-base-url" name="stt_base_url" placeholder="http://127.0.0.1:5001/v1" spellcheck="false" autocomplete="off" autocapitalize="none">
-          </div>
-
-          <div class="field field-full" id="stt-model-field" hidden>
-            <label for="stt-model">STT Model</label>
-            <input type="text" id="stt-model" name="stt_model" placeholder="base.en" list="stt-model-suggestions" spellcheck="false" autocomplete="off" autocapitalize="none">
-            <datalist id="stt-model-suggestions"></datalist>
-          </div>
-
-          <div class="field field-full" id="stt-api-key-field" hidden>
-            <label for="stt-api-key">STT API Key <small id="stt-api-key-status">(optional — reuses saved Gemini/OpenAI key)</small></label>
-            <input type="password" id="stt-api-key" name="stt_api_key" placeholder="Leave blank to reuse main provider API key" autocomplete="new-password" spellcheck="false">
-          </div>
-
-          <div class="field field-full">
-            <div class="checkbox-row">
-              <input type="checkbox" id="stt-auto-send" name="stt_auto_send">
-              <label for="stt-auto-send">Auto-send message immediately after speaking</label>
-            </div>
-          </div>
-        </div>
-
-        <div class="test-row">
-          <button type="button" id="detect-stt-btn" class="btn btn-ghost btn-sm">Detect Local STT</button>
-          <button type="button" id="test-stt-btn" class="btn btn-ghost btn-sm">Test STT</button>
-          <span id="test-stt-status" class="test-status" role="status"></span>
-        </div>
-
-        <p class="hint" id="stt-hint">
-          Offline faster-whisper setup (~145 MB base.en, CPU int8): <code>./setup-stt.sh</code> (Linux) or <code>.\setup-stt-windows.bat</code> (Windows PowerShell).
-        </p>
-      </div>
-
-      <details class="advanced-box">
-        <summary>Advanced (Temperature, Max Tokens, Max Steps &amp; System Prompt)</summary>
-        <div class="form-grid advanced-grid">
-          <label class="field">
-            <span>Temperature (0.0 – 2.0)</span>
-            <input type="number" id="setting-temperature" min="0" max="2" step="0.1" value="0.3">
-          </label>
-          <label class="field">
-            <span>Max Output Tokens</span>
-            <input type="number" id="setting-max-tokens" min="64" max="32768" step="64" value="2048">
-          </label>
-          <label class="field field-full">
-            <span>Max Tool Steps per Turn (1 – 50)</span>
-            <input type="number" id="setting-max-steps" min="1" max="50" step="1" value="8">
-          </label>
-          <label class="field field-full">
-            <span>System Prompt</span>
-            <textarea id="setting-system-prompt" rows="3"></textarea>
-          </label>
-        </div>
-      </details>
-
-      <p class="hint config-path-hint" id="config-path-hint"></p>
-
-      <div class="dialog-actions">
-        <div class="spacer"></div>
-        <button type="button" id="cancel-settings-btn" class="btn btn-ghost">Cancel</button>
-        <button type="submit" id="save-settings-btn" class="btn btn-primary">Save Settings</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- Clear Confirmation Modal -->
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" closedby="any">
