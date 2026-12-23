@@ -11,24 +11,39 @@ import uuid
 from typing import Any
 
 
+from backend.logs import log_event, redact_secrets
+
+
 class ProviderError(Exception):
     """Raised when an LLM provider returns an error or is unreachable."""
 
 
+def _validate_http_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ProviderError(f"Unsupported URL scheme or host in '{redact_secrets(url)}'. Only http:// and https:// are allowed.")
+
+
+def _strip_query(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+
 def _friendly_connection_error(url: str, reason: Any) -> str:
-    text = str(reason)
+    safe_url = redact_secrets(_strip_query(url))
+    text = redact_secrets(str(reason))
     if "10061" in text or "Connection refused" in text or "actively refused" in text:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlparse(safe_url)
         host = parsed.hostname or "localhost"
-        port = parsed.port
+        port_part = f":{parsed.port}" if parsed.port else ""
         hint = (
-            f"Nothing is listening on {host}:{port}. "
+            f"Nothing is listening on {host}{port_part}. "
             "If using Ollama, start it (`ollama serve`, port 11434). "
             "If using LM Studio, start the local server (usually port 1234). "
             "If using a cloud API (Gemini / OpenAI / Anthropic / OpenRouter), select that provider in Settings instead of Custom."
         )
-        return f"Connection refused ({url}): {hint}"
-    return f"Connection failed ({url}): {reason}"
+        return f"Connection refused ({safe_url}): {hint}"
+    return f"Connection failed ({safe_url}): {text}"
 
 
 def _http_json(
@@ -38,6 +53,7 @@ def _http_json(
     timeout: int = 120,
     method: str | None = None,
 ) -> dict[str, Any]:
+    _validate_http_url(url)
     req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -53,12 +69,18 @@ def _http_json(
             body = resp.read().decode("utf-8", errors="replace")
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise ProviderError(f"HTTP {exc.code}: {err_body[:800]}") from exc
+        err_body = redact_secrets(exc.read().decode("utf-8", errors="replace"))
+        msg = f"HTTP {exc.code}: {err_body[:800]}"
+        log_event("ERROR", "llm", f"HTTP {exc.code} from {_strip_query(url)}", err_body[:800])
+        raise ProviderError(msg) from exc
     except urllib.error.URLError as exc:
-        raise ProviderError(_friendly_connection_error(url, exc.reason)) from exc
+        msg = _friendly_connection_error(url, exc.reason)
+        log_event("ERROR", "llm", msg)
+        raise ProviderError(msg) from exc
     except Exception as exc:
-        raise ProviderError(f"Request error: {exc}") from exc
+        msg = f"Request error: {redact_secrets(str(exc))}"
+        log_event("ERROR", "llm", msg)
+        raise ProviderError(msg) from exc
 
 
 def list_ollama_models(base_url: str = "http://127.0.0.1:11434") -> dict[str, Any]:
@@ -104,19 +126,26 @@ def test_provider_connection(provider_cfg: dict[str, Any]) -> dict[str, Any]:
                     "ok": True,
                     "message": f"Connected to Ollama ({len(names)} models found). Note: '{model}' is not pulled yet.",
                 }
+            log_event("INFO", "llm", f"Ollama test OK ({len(names)} models)")
             return {
                 "ok": True,
                 "message": f"Connected to Ollama ({len(names)} model(s) installed).",
             }
 
         if ptype == "gemini":
-            qs = urllib.parse.urlencode({"key": api_key})
+            headers = {"x-goog-api-key": api_key} if api_key else {}
             if model:
                 clean_model = model.removeprefix("models/")
-                _http_json(f"{base_url}/models/{urllib.parse.quote(clean_model, safe='')}?{qs}", timeout=12)
+                _http_json(
+                    f"{base_url}/models/{urllib.parse.quote(clean_model, safe='')}",
+                    headers=headers,
+                    timeout=12,
+                )
+                log_event("INFO", "llm", f"Gemini test OK (model: {clean_model})")
                 return {"ok": True, "message": f"Connected to Gemini! Model '{clean_model}' is available."}
-            data = _http_json(f"{base_url}/models?{qs}", timeout=12)
+            data = _http_json(f"{base_url}/models", headers=headers, timeout=12)
             count = len(data.get("models") or [])
+            log_event("INFO", "llm", f"Gemini test OK ({count} models)")
             return {"ok": True, "message": f"Connected to Gemini ({count} models accessible)."}
 
         if ptype == "anthropic":
@@ -129,6 +158,7 @@ def test_provider_connection(provider_cfg: dict[str, Any]) -> dict[str, Any]:
             }
             headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
             _http_json(f"{base_url}/v1/messages", payload=payload, headers=headers, timeout=15)
+            log_event("INFO", "llm", f"Anthropic test OK (model: {model})")
             return {"ok": True, "message": f"Connected to Anthropic! Model '{model}' responded."}
 
         # OpenAI / OpenRouter / llama.cpp / LM Studio / Custom
@@ -136,10 +166,11 @@ def test_provider_connection(provider_cfg: dict[str, Any]) -> dict[str, Any]:
         try:
             data = _http_json(f"{base_url}/models", headers=headers, timeout=10)
             count = len(data.get("data") or [])
+            log_event("INFO", "llm", f"OpenAI-compatible test OK ({count} models at {_strip_query(base_url)})")
             return {"ok": True, "message": f"Connected! Endpoint reachable ({count} models listed)."}
         except ProviderError as exc:
             # Some OpenAI-compatible servers disable /models; fall back to a 1-token chat ping
-            if model and ("404" in str(exc) or "405" in str(exc)):
+            if model and (str(exc).startswith("HTTP 404") or str(exc).startswith("HTTP 405")):
                 _http_json(
                     f"{base_url}/chat/completions",
                     payload={
@@ -153,6 +184,7 @@ def test_provider_connection(provider_cfg: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": True, "message": f"Connected! Model '{model}' responded."}
             raise
     except ProviderError as exc:
+        log_event("WARN", "llm", f"Connection test failed for {ptype}: {exc}")
         return {"ok": False, "message": str(exc)}
 
 
@@ -501,10 +533,10 @@ def _call_gemini(
             }
         ]
 
-    qs = urllib.parse.urlencode({"key": api_key})
     safe_model = urllib.parse.quote(model.removeprefix("models/"), safe="")
-    url = f"{base_url}/models/{safe_model}:generateContent?{qs}"
-    res = _http_json(url, payload=payload, timeout=120)
+    url = f"{base_url}/models/{safe_model}:generateContent"
+    headers = {"x-goog-api-key": api_key} if api_key else {}
+    res = _http_json(url, payload=payload, headers=headers, timeout=120)
     cand = (res.get("candidates") or [{}])[0]
     raw_parts = (cand.get("content") or {}).get("parts") or []
 

@@ -30,6 +30,10 @@
     detectTtsSeq: 0,
     detectSttSeq: 0,
     testSttSeq: 0,
+    logsSeq: 0,
+    logsTimerId: 0,
+    logsSearchTimer: 0,
+    lastLogs: [],
     lastToastMsg: "",
   };
 
@@ -107,6 +111,18 @@
     checkOcrBtn: $("check-ocr-btn"),
     ocrStatus: $("ocr-status"),
     configPathHint: $("config-path-hint"),
+    logsCountPill: $("logs-count-pill"),
+    logsLevelFilter: $("logs-level-filter"),
+    logsSourceFilter: $("logs-source-filter"),
+    logsSearch: $("logs-search"),
+    logsAutoRefresh: $("logs-auto-refresh"),
+    logsRefreshBtn: $("logs-refresh-btn"),
+    logsCopyBtn: $("logs-copy-btn"),
+    logsDownloadBtn: $("logs-download-btn"),
+    logsClearBtn: $("logs-clear-btn"),
+    logsSummary: $("logs-summary"),
+    logsViewer: $("logs-viewer"),
+    logsPathHint: $("logs-path-hint"),
     toastRegion: $("toast-region"),
     liveAnnouncer: $("live-announcer"),
   };
@@ -175,7 +191,7 @@
   }
 
   function updateActiveNavLink(hash) {
-    const target = hash && /^#(provider|tts|stt|advanced)$/.test(hash) ? hash : "#provider";
+    const target = hash && /^#(provider|tts|stt|advanced|logs)$/.test(hash) ? hash : "#provider";
     for (const link of document.querySelectorAll(".settings-nav-link")) {
       if (link.getAttribute("href") === target) {
         link.setAttribute("aria-current", "location");
@@ -957,6 +973,7 @@
       els.saveStatus.textContent = "Saved!";
       els.saveStatus.className = "test-status ok";
       showToast("Settings, API keys, TTS & STT saved.");
+      loadLogs();
     } catch (err) {
       els.saveStatus.textContent = `Save failed: ${err.message}`;
       els.saveStatus.className = "test-status err";
@@ -967,11 +984,215 @@
     }
   });
 
+  // Logs Viewer (/settings#logs)
+  function formatLogTime(tsSec) {
+    const d = new Date((Number(tsSec) || 0) * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function formatLogsAsText(entries) {
+    return entries
+      .slice()
+      .reverse()
+      .map((e) => {
+        const d = new Date((Number(e.ts) || 0) * 1000);
+        const stamp = Number.isNaN(d.getTime()) ? "" : d.toISOString().replace("T", " ").slice(0, 19);
+        const lv = String(e.level || "INFO").padEnd(5, " ");
+        const src = String(e.source || "app");
+        const det = e.details ? ` | ${e.details}` : "";
+        return `[${stamp}] ${lv} [${src}] ${e.message || ""}${det}`;
+      })
+      .join("\n");
+  }
+
+  function getLogFilterParams() {
+    const qs = new URLSearchParams();
+    if (els.logsLevelFilter?.value) qs.set("level", els.logsLevelFilter.value);
+    if (els.logsSourceFilter?.value) qs.set("source", els.logsSourceFilter.value);
+    if (els.logsSearch?.value.trim()) qs.set("q", els.logsSearch.value.trim());
+    qs.set("limit", "200");
+    return qs;
+  }
+
+  function renderLogs(data) {
+    const entries = Array.isArray(data?.logs) ? data.logs : [];
+    state.lastLogs = entries;
+    const total = Number(data?.total || 0);
+    const counts = data?.counts || {};
+    if (els.logsCountPill) {
+      els.logsCountPill.textContent = `${total} entr${total === 1 ? "y" : "ies"}`;
+    }
+    if (els.logsSummary) {
+      const parts = [
+        `Showing ${entries.length} of ${total}`,
+        `ERROR: ${counts.ERROR || 0}`,
+        `WARN: ${counts.WARN || 0}`,
+        `INFO: ${counts.INFO || 0}`,
+      ];
+      els.logsSummary.textContent = parts.join(" · ");
+    }
+    if (els.logsPathHint && data?.log_path) {
+      els.logsPathHint.textContent = `Log file: ${data.log_path} (rotates at 1 MB; secrets redacted automatically)`;
+    }
+    if (!els.logsViewer) return;
+
+    const openIds = new Set();
+    els.logsViewer.querySelectorAll("details.log-details[open]").forEach((el) => {
+      if (el.dataset.logId) openIds.add(el.dataset.logId);
+    });
+
+    if (entries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "logs-empty";
+      empty.textContent = total === 0 ? "No log entries recorded yet." : "No log entries match the current filters.";
+      els.logsViewer.replaceChildren(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const e of entries) {
+      const lv = String(e.level || "INFO").toUpperCase();
+      const row = document.createElement("div");
+      row.className = `log-row ${lv.toLowerCase()}`;
+
+      const head = document.createElement("div");
+      head.className = "log-head";
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "log-time";
+      timeEl.textContent = formatLogTime(e.ts);
+
+      const lvEl = document.createElement("span");
+      lvEl.className = `log-level ${lv}`;
+      lvEl.textContent = lv;
+
+      const srcEl = document.createElement("span");
+      srcEl.className = "log-source";
+      srcEl.textContent = String(e.source || "app");
+
+      const msgEl = document.createElement("span");
+      msgEl.className = "log-msg";
+      msgEl.textContent = String(e.message || "");
+
+      head.append(timeEl, lvEl, srcEl, msgEl);
+      row.appendChild(head);
+
+      if (e.details) {
+        const det = document.createElement("details");
+        det.className = "log-details";
+        const lid = String(e.id || `${e.ts}-${e.source}`);
+        det.dataset.logId = lid;
+        if (openIds.has(lid)) det.open = true;
+        const sum = document.createElement("summary");
+        sum.textContent = "Details";
+        const pre = document.createElement("pre");
+        pre.textContent = String(e.details);
+        det.append(sum, pre);
+        row.appendChild(det);
+      }
+
+      frag.appendChild(row);
+    }
+    els.logsViewer.replaceChildren(frag);
+  }
+
+  async function loadLogs(silent = false) {
+    if (!els.logsViewer) return;
+    const seq = ++state.logsSeq;
+    try {
+      const qs = getLogFilterParams();
+      const data = await apiJson(`/api/logs?${qs.toString()}`);
+      if (seq !== state.logsSeq) return;
+      renderLogs(data);
+    } catch (err) {
+      if (!silent && seq === state.logsSeq && els.logsSummary) {
+        els.logsSummary.textContent = `Could not load logs: ${err.message}`;
+      }
+    }
+  }
+
+  function stopLogsPolling() {
+    if (state.logsTimerId) {
+      clearInterval(state.logsTimerId);
+      state.logsTimerId = 0;
+    }
+  }
+
+  function syncLogsPolling() {
+    stopLogsPolling();
+    if (!els.logsAutoRefresh?.checked || document.hidden) return;
+    state.logsTimerId = setInterval(() => {
+      if (!document.hidden) loadLogs(true);
+    }, 5000);
+  }
+
+  els.logsLevelFilter?.addEventListener("change", () => loadLogs(false));
+  els.logsSourceFilter?.addEventListener("change", () => loadLogs(false));
+  els.logsSearch?.addEventListener("input", () => {
+    clearTimeout(state.logsSearchTimer);
+    state.logsSearchTimer = setTimeout(() => loadLogs(false), 180);
+  });
+  els.logsAutoRefresh?.addEventListener("change", syncLogsPolling);
+  els.logsRefreshBtn?.addEventListener("click", () => loadLogs(false));
+  els.logsCopyBtn?.addEventListener("click", async () => {
+    const txt = formatLogsAsText(state.lastLogs || []);
+    if (!txt) {
+      showToast("No logs to copy.", "err");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("Copied logs to clipboard.");
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.style.cssText = "position:fixed;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        showToast("Copied logs to clipboard.");
+      } catch {
+        showToast("Copy failed.", "err");
+      } finally {
+        ta.remove();
+      }
+    }
+  });
+  els.logsDownloadBtn?.addEventListener("click", () => {
+    const qs = getLogFilterParams();
+    const link = document.createElement("a");
+    link.href = `/api/logs/download?${qs.toString()}`;
+    link.download = "localdesk.log";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  });
+  els.logsClearBtn?.addEventListener("click", async () => {
+    if (!els.logsClearBtn) return;
+    els.logsClearBtn.disabled = true;
+    try {
+      await apiJson("/api/logs", { method: "DELETE" });
+      await loadLogs(false);
+      showToast("Logs cleared.");
+    } catch (err) {
+      showToast(`Could not clear logs: ${err.message}`, "err");
+    } finally {
+      els.logsClearBtn.disabled = false;
+    }
+  });
+
+  document.addEventListener("visibilitychange", syncLogsPolling);
+
   for (const link of document.querySelectorAll(".settings-nav-link")) {
     link.addEventListener("click", () => updateActiveNavLink(link.getAttribute("href")));
   }
   window.addEventListener("hashchange", () => updateActiveNavLink(location.hash));
-  window.addEventListener("pagehide", stopSpeaking);
+  window.addEventListener("pagehide", () => {
+    stopSpeaking();
+    stopLogsPolling();
+  });
 
   if ("speechSynthesis" in window) {
     window.speechSynthesis.addEventListener?.("voiceschanged", () => {
@@ -981,6 +1202,8 @@
 
   updateActiveNavLink(location.hash);
   loadAllSettings().then(() => {
+    loadLogs(true);
+    syncLogsPolling();
     if (location.hash) {
       document.querySelector(location.hash)?.scrollIntoView?.({ behavior: "auto" });
     }

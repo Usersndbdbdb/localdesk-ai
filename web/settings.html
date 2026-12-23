@@ -26,6 +26,7 @@
         <a href="#tts" class="settings-nav-link">Voice Output (TTS)</a>
         <a href="#stt" class="settings-nav-link">Voice Input (STT)</a>
         <a href="#advanced" class="settings-nav-link">Advanced</a>
+        <a href="#logs" class="settings-nav-link">Logs</a>
       </nav>
 
       <div class="settings-topbar-right">
@@ -337,6 +338,65 @@
         <button type="submit" id="save-settings-btn" class="btn btn-primary">Save Settings</button>
       </div>
     </form>
+
+    <!-- Section 5: System & Activity Logs (outside settings form so Enter in search won't submit settings) -->
+    <section id="logs" class="settings-section logs-section" aria-labelledby="sec-logs-title">
+      <div class="settings-section-head">
+        <div>
+          <h2 id="sec-logs-title">Logs Viewer</h2>
+          <p class="hint">Inspect live server, LLM, tool, TTS, STT, OCR &amp; config activity. API keys and bearer tokens are automatically redacted.</p>
+        </div>
+        <span class="pill" id="logs-count-pill">0 entries</span>
+      </div>
+
+      <div class="provider-card logs-card">
+        <div class="logs-toolbar">
+          <select id="logs-level-filter" aria-label="Filter logs by level">
+            <option value="">All Levels</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+            <option value="INFO">INFO</option>
+            <option value="DEBUG">DEBUG</option>
+          </select>
+
+          <select id="logs-source-filter" aria-label="Filter logs by source">
+            <option value="">All Sources</option>
+            <option value="app">app</option>
+            <option value="server">server</option>
+            <option value="agent">agent</option>
+            <option value="tool">tool</option>
+            <option value="llm">llm</option>
+            <option value="tts">tts</option>
+            <option value="stt">stt</option>
+            <option value="ocr">ocr</option>
+            <option value="config">config</option>
+          </select>
+
+          <input type="search" id="logs-search" placeholder="Search logs..." aria-label="Search logs" autocomplete="off">
+
+          <label class="checkbox-row logs-autorefresh">
+            <input type="checkbox" id="logs-auto-refresh" checked>
+            <span>Auto-refresh</span>
+          </label>
+        </div>
+
+        <div class="logs-actions">
+          <button type="button" id="logs-refresh-btn" class="btn btn-ghost btn-sm">Refresh</button>
+          <button type="button" id="logs-copy-btn" class="btn btn-ghost btn-sm">Copy Logs</button>
+          <button type="button" id="logs-download-btn" class="btn btn-ghost btn-sm">Download .log</button>
+          <div class="spacer"></div>
+          <button type="button" id="logs-clear-btn" class="btn btn-danger-ghost btn-sm">Clear Logs</button>
+        </div>
+
+        <div id="logs-summary" class="logs-summary" role="status" aria-live="polite"></div>
+
+        <div id="logs-viewer" class="logs-viewer scroller" role="log" aria-live="off" aria-label="Application logs">
+          <div class="logs-empty">Loading logs…</div>
+        </div>
+
+        <p class="hint config-path-hint" id="logs-path-hint"></p>
+      </div>
+    </section>
   </main>
 
   <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>

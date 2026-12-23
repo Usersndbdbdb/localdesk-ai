@@ -307,6 +307,9 @@ def _http_post_json(
     req_headers = {"Content-Type": content_type}
     if headers:
         req_headers.update(headers)
+    parsed_check = urllib.parse.urlparse(url)
+    if parsed_check.scheme not in ("http", "https") or not parsed_check.hostname:
+        raise STTError(f"Unsupported STT URL scheme or host: {url}")
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -314,18 +317,29 @@ def _http_post_json(
             return resp.read().decode("utf-8", errors="replace"), ctype
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
+        from backend.logs import log_event
+
+        log_event("ERROR", "stt", f"STT HTTP {exc.code} from {parsed_check.netloc}{parsed_check.path}", err_body[:500])
         raise STTError(f"HTTP {exc.code}: {err_body[:500]}") from exc
     except urllib.error.URLError as exc:
         msg = str(exc.reason)
         if "10061" in msg or "Connection refused" in msg or "actively refused" in msg:
-            parsed = urllib.parse.urlparse(url)
-            raise STTError(
-                f"STT server not running at {parsed.hostname}:{parsed.port}. "
+            port_part = f":{parsed_check.port}" if parsed_check.port else ""
+            err_msg = (
+                f"STT server not running at {parsed_check.hostname}{port_part}. "
                 "Start your local STT server (`./setup-stt.sh --start` on Linux or `.\\setup-stt-windows.bat --start` on Windows) "
                 "or switch STT engine in Settings."
-            ) from exc
-        raise STTError(f"STT connection failed ({url}): {msg}") from exc
+            )
+        else:
+            err_msg = f"STT connection failed ({url}): {msg}"
+        from backend.logs import log_event
+
+        log_event("ERROR", "stt", err_msg)
+        raise STTError(err_msg) from exc
     except Exception as exc:
+        from backend.logs import log_event
+
+        log_event("ERROR", "stt", f"STT request failed: {exc}")
         raise STTError(f"STT request failed: {exc}") from exc
 
 
@@ -370,7 +384,8 @@ def transcribe_audio(
 
     engine = str(stt_cfg.get("engine") or "browser")
     clean_mime = _normalize_mime_type(mime_type)
-    safe_name = Path(filename or f"recording{_extension_for_mime(clean_mime)}").name
+    raw_fname = (filename or f"recording{_extension_for_mime(clean_mime)}").replace("\\", "/")
+    safe_name = Path(raw_fname).name
     if "." not in safe_name:
         safe_name += _extension_for_mime(clean_mime)
 
@@ -383,9 +398,11 @@ def transcribe_audio(
     if engine in ("whisper_http", "openai_compat"):
         default_base = "http://127.0.0.1:5001/v1" if engine == "whisper_http" else "https://api.openai.com/v1"
         eff_base = (base_url or default_base).rstrip("/")
-        if not api_key and "api.openai.com" in eff_base:
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_openai_host = parsed_host == "api.openai.com"
+        if not api_key and is_openai_host:
             api_key = str((app_cfg.get("providers") or {}).get("openai", {}).get("api_key") or "").strip()
-        if "api.openai.com" in eff_base and not api_key:
+        if is_openai_host and not api_key:
             raise STTError("API key missing for OpenAI STT. Add your key in Settings -> Speech-to-Text or OpenAI provider.")
 
         eff_model = model or ("base.en" if engine == "whisper_http" else "gpt-4o-mini-transcribe")
@@ -404,6 +421,8 @@ def transcribe_audio(
         if "json" in resp_ctype:
             try:
                 data = json.loads(raw_text)
+                if not isinstance(data, dict):
+                    raise STTError("Unexpected JSON structure returned by STT server.")
                 text = str(data.get("text") or "").strip()
                 comp = analyze_utterance_completeness(text)
                 return {
@@ -424,13 +443,15 @@ def transcribe_audio(
         }
 
     if engine == "gemini":
-        if not api_key:
+        eff_base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_google_host = parsed_host == "generativelanguage.googleapis.com"
+        if not api_key and is_google_host:
             api_key = str((app_cfg.get("providers") or {}).get("gemini", {}).get("api_key") or "").strip()
-        if not api_key:
+        if not api_key and is_google_host:
             raise STTError(
                 "Gemini API key missing. Add your Gemini API key in Settings -> Model Providers or Speech-to-Text."
             )
-        eff_base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         eff_model = (model or "gemini-3.5-transcribe").removeprefix("models/")
         b64_audio = base64.b64encode(audio_bytes).decode("ascii")
         payload = {
@@ -443,17 +464,22 @@ def transcribe_audio(
                 }
             ],
         }
+        headers = {"x-goog-api-key": api_key} if api_key else {}
         raw_text, _ = _http_post_json(
             f"{eff_base}/interactions",
             json.dumps(payload).encode("utf-8"),
             content_type="application/json",
-            headers={"x-goog-api-key": api_key},
+            headers=headers,
             timeout=90,
         )
         try:
             data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             raise STTError("Invalid JSON returned by Gemini Transcribe API.") from exc
+        if not isinstance(data, dict):
+            raise STTError("Unexpected JSON structure returned by Gemini Transcribe API.")
+        if data.get("status") == "failed":
+            raise STTError(f"Gemini Transcribe failed: {data.get('error') or 'status failed'}")
 
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
             text = data["output_text"].strip()
@@ -467,10 +493,10 @@ def transcribe_audio(
 
         parts: list[str] = []
         for step in data.get("steps") or []:
-            if step.get("type") != "model_output":
+            if not isinstance(step, dict) or step.get("type") != "model_output":
                 continue
             for item in step.get("content") or []:
-                if item.get("type") == "text" and item.get("text"):
+                if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
                     parts.append(str(item["text"]))
         text = " ".join(parts).strip()
         comp = analyze_utterance_completeness(text)
@@ -484,6 +510,19 @@ def transcribe_audio(
     raise STTError(f"STT engine '{engine}' runs in the browser or is unsupported on the server.")
 
 
+def _http_get_json_with_headers(url: str, headers: dict[str, str] | None = None, timeout: float = 3.0) -> Any:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise STTError(f"Unsupported URL scheme or host: {url}")
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw else {}
+
+
 def test_stt_connection(stt_cfg: dict[str, Any], app_cfg: dict[str, Any]) -> dict[str, Any]:
     """Check whether the selected STT engine is reachable and configured."""
     engine = str(stt_cfg.get("engine") or "browser")
@@ -491,38 +530,51 @@ def test_stt_connection(stt_cfg: dict[str, Any], app_cfg: dict[str, Any]) -> dic
     api_key = str(stt_cfg.get("api_key") or "").strip()
 
     if engine == "browser":
-        return {"ok": True, "message": "Browser Web Speech API needs no server (works in Chrome/Edge/Brave)."}
+        return {"ok": True, "message": "Browser Web Speech API needs no server (works in Chrome/Edge)."}
 
     if engine == "gemini":
-        if not api_key:
+        eff_base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_google_host = parsed_host == "generativelanguage.googleapis.com"
+        if not api_key and is_google_host:
             api_key = str((app_cfg.get("providers") or {}).get("gemini", {}).get("api_key") or "").strip()
-        if not api_key:
+        if not api_key and is_google_host:
             return {"ok": False, "message": "Gemini API key missing. Add one in Settings -> Model Providers or STT."}
-        return {"ok": True, "message": "Gemini 3.5 Transcribe is configured and ready (API key saved)."}
+        try:
+            headers = {"x-goog-api-key": api_key} if api_key else {}
+            _http_get_json_with_headers(f"{eff_base}/models", headers=headers, timeout=5.0)
+            return {"ok": True, "message": f"Gemini Transcribe endpoint reachable at {eff_base}."}
+        except Exception as exc:
+            return {"ok": False, "message": f"Cannot reach Gemini STT endpoint ({eff_base}): {exc}"}
 
     if engine in ("whisper_http", "openai_compat"):
         default_base = "http://127.0.0.1:5001/v1" if engine == "whisper_http" else "https://api.openai.com/v1"
         eff_base = (base_url or default_base).rstrip("/")
-        if "api.openai.com" in eff_base:
-            if not api_key:
-                api_key = str((app_cfg.get("providers") or {}).get("openai", {}).get("api_key") or "").strip()
-            if not api_key:
-                return {"ok": False, "message": "OpenAI API key missing. Add one in Settings -> Model Providers or STT."}
-            return {"ok": True, "message": "OpenAI Whisper API key found and ready."}
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_openai_host = parsed_host == "api.openai.com"
+        if is_openai_host and not api_key:
+            api_key = str((app_cfg.get("providers") or {}).get("openai", {}).get("api_key") or "").strip()
+        if is_openai_host and not api_key:
+            return {"ok": False, "message": "OpenAI API key missing. Add one in Settings -> Model Providers or STT."}
 
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         root_url = eff_base[:-3] if eff_base.endswith("/v1") else eff_base
-        for probe_url in (f"{root_url}/health", f"{eff_base}/models"):
+        probes = [f"{eff_base}/models"] if is_openai_host else [f"{root_url}/health", f"{eff_base}/models"]
+        last_err = ""
+        for probe_url in probes:
             try:
-                data = _http_get_json(probe_url, timeout=2.0)
+                data = _http_get_json_with_headers(probe_url, headers=headers, timeout=3.0)
                 model = data.get("model") if isinstance(data, dict) else ""
                 suffix = f" (model: {model})" if model else ""
                 return {"ok": True, "message": f"STT server online at {eff_base}{suffix}."}
-            except Exception:
+            except Exception as exc:
+                last_err = str(exc)
                 continue
+        detail = f" ({last_err})" if last_err and is_openai_host else ""
         return {
             "ok": False,
             "message": (
-                f"Cannot reach STT server at {eff_base}. "
+                f"Cannot reach STT server at {eff_base}{detail}. "
                 "Start it with `./setup-stt.sh --start` (Linux) or `.\\setup-stt-windows.bat --start` (Windows)."
             ),
         }

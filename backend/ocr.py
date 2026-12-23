@@ -462,6 +462,9 @@ def capture_and_ocr(
     if truncated:
         clean = clean[:limit].rstrip() + "\n... [truncated]"
 
+    from backend.logs import log_event
+
+    log_event("INFO", "ocr", f"Screen OCR completed ({mode}, engine={engine}, chars={len(clean)})")
     return {
         "text": clean,
         "engine": engine,

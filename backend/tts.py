@@ -133,6 +133,9 @@ def _http_post_bytes(
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
+    parsed_check = urllib.parse.urlparse(url)
+    if parsed_check.scheme not in ("http", "https") or not parsed_check.hostname:
+        raise TTSError(f"Unsupported TTS URL scheme or host: {url}")
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
     try:
@@ -141,17 +144,28 @@ def _http_post_bytes(
             return resp.read(), ctype
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
+        from backend.logs import log_event
+
+        log_event("ERROR", "tts", f"TTS HTTP {exc.code} from {parsed_check.netloc}{parsed_check.path}", err_body[:500])
         raise TTSError(f"HTTP {exc.code}: {err_body[:500]}") from exc
     except urllib.error.URLError as exc:
         msg = str(exc.reason)
         if "10061" in msg or "Connection refused" in msg or "actively refused" in msg:
-            parsed = urllib.parse.urlparse(url)
-            raise TTSError(
-                f"TTS server not running at {parsed.hostname}:{parsed.port}. "
+            port_part = f":{parsed_check.port}" if parsed_check.port else ""
+            err_msg = (
+                f"TTS server not running at {parsed_check.hostname}{port_part}. "
                 "Start your local TTS server (e.g. `./setup-tts.sh --start` for Piper on port 5000) or switch TTS engine in Settings."
-            ) from exc
-        raise TTSError(f"TTS connection failed ({url}): {msg}") from exc
+            )
+        else:
+            err_msg = f"TTS connection failed ({url}): {msg}"
+        from backend.logs import log_event
+
+        log_event("ERROR", "tts", err_msg)
+        raise TTSError(err_msg) from exc
     except Exception as exc:
+        from backend.logs import log_event
+
+        log_event("ERROR", "tts", f"TTS request failed: {exc}")
         raise TTSError(f"TTS request failed: {exc}") from exc
 
 
@@ -188,13 +202,15 @@ def synthesize_speech(
         if voice:
             payload["voice"] = voice
         audio, ctype = _http_post_bytes(url, payload, timeout=45)
+        if not audio:
+            raise TTSError("TTS server returned empty audio.")
         return audio, (ctype if ctype.startswith("audio/") else "audio/wav")
 
     if engine == "piper_cli":
         cmd_prefix = _find_piper_cmd()
         if not cmd_prefix:
             raise TTSError(
-                "Piper CLI is not installed yet. Run `./setup-tts.sh` (Linux) or `setup-tts-windows.bat` (Windows), "
+                "Piper CLI is not installed yet. Run `./setup-tts.sh` (Linux) or `.\\setup-tts-windows.bat` (Windows), "
                 "or run `pip install piper-tts`."
             )
         voice_model = model or voice or "en_US-lessac-medium"
@@ -227,29 +243,37 @@ def synthesize_speech(
 
     if engine == "openai_compat":
         eff_base = base_url or "http://127.0.0.1:8880/v1"
-        if not api_key and "api.openai.com" in eff_base:
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_openai_host = parsed_host == "api.openai.com"
+        if not api_key and is_openai_host:
             api_key = str((app_cfg.get("providers") or {}).get("openai", {}).get("api_key") or "").strip()
-        if "api.openai.com" in eff_base and not api_key:
+        if is_openai_host and not api_key:
             raise TTSError("API key missing for OpenAI TTS. Add your key in Settings -> Voice/TTS or OpenAI provider.")
+        is_local_kokoro = parsed_host in ("127.0.0.1", "localhost", "::1") and urllib.parse.urlparse(eff_base).port == 8880
         payload = {
-            "model": model or ("kokoro" if "8880" in eff_base else "tts-1"),
+            "model": model or ("kokoro" if is_local_kokoro else "tts-1"),
             "input": clean_text,
-            "voice": voice or ("af_heart" if "8880" in eff_base else "alloy"),
+            "voice": voice or ("af_heart" if is_local_kokoro else "alloy"),
             "response_format": "wav",
             "speed": speed,
         }
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        audio, ctype = _http_post_bytes(f"{eff_base}/audio/speech", payload, headers=headers, timeout=45)
+        url = eff_base if eff_base.endswith("/audio/speech") else f"{eff_base}/audio/speech"
+        audio, ctype = _http_post_bytes(url, payload, headers=headers, timeout=45)
+        if not audio:
+            raise TTSError("TTS server returned empty audio.")
         return audio, (ctype if ctype.startswith("audio/") else "audio/wav")
 
     if engine == "gemini":
-        if not api_key:
+        eff_base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        parsed_host = (urllib.parse.urlparse(eff_base).hostname or "").lower()
+        is_google_host = parsed_host == "generativelanguage.googleapis.com"
+        if not api_key and is_google_host:
             api_key = str((app_cfg.get("providers") or {}).get("gemini", {}).get("api_key") or "").strip()
-        if not api_key:
+        if not api_key and is_google_host:
             raise TTSError(
                 "Gemini API key missing. Add your Gemini API key in Settings -> Model Providers or Voice / TTS."
             )
-        eff_base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         eff_model = (model or "gemini-3.8-flash-lite-tts").removeprefix("models/")
         eff_voice = voice or "Kore"
         payload = {
@@ -269,28 +293,37 @@ def synthesize_speech(
             "response_format": {"type": "audio"},
             "generation_config": {"speech_config": [{"voice": eff_voice}]},
         }
+        headers = {"x-goog-api-key": api_key} if api_key else {}
         raw_bytes, _ = _http_post_bytes(
             f"{eff_base}/interactions",
             payload,
-            headers={"x-goog-api-key": api_key},
+            headers=headers,
             timeout=60,
         )
         try:
             data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
             raise TTSError("Invalid JSON returned by Gemini TTS API.") from exc
+        if not isinstance(data, dict):
+            raise TTSError("Unexpected JSON structure returned by Gemini TTS API.")
 
         audio_b64 = None
         mime = "audio/wav"
         for step in data.get("steps") or []:
-            if step.get("type") != "model_output":
+            if not isinstance(step, dict) or step.get("type") != "model_output":
                 continue
             for item in step.get("content") or []:
-                if item.get("type") == "audio" and item.get("data"):
+                if isinstance(item, dict) and item.get("type") == "audio" and item.get("data"):
                     audio_b64 = item["data"]
                     mime = item.get("mime_type") or "audio/wav"
         if not audio_b64:
             raise TTSError("Gemini TTS returned no audio data.")
-        return base64.b64decode(audio_b64), mime
+        try:
+            decoded_audio = base64.b64decode(audio_b64)
+        except Exception as exc:
+            raise TTSError("Gemini TTS returned invalid base64 audio.") from exc
+        if not decoded_audio:
+            raise TTSError("Gemini TTS returned empty audio.")
+        return decoded_audio, mime
 
     raise TTSError(f"TTS engine '{engine}' runs in the browser or is unsupported on the server.")

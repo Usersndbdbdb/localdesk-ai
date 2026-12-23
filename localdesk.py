@@ -9,6 +9,7 @@ import threading
 import webbrowser
 
 from backend.config import HistoryDB, load_config
+from backend.logs import get_log_path, log_event
 from backend.server import create_server
 
 
@@ -22,19 +23,27 @@ def main() -> int:
     load_config()
     db = HistoryDB()
     server = create_server(host=args.host, port=args.port, db=db)
-    url = f"http://{args.host}:{args.port}"
+    host_display = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
+    url = f"http://{host_display}:{server.server_address[1]}"
 
+    log_event("INFO", "app", f"LocalDesk AI started at {url}", {"python": sys.version.split()[0], "log_path": str(get_log_path())})
     print(f"LocalDesk AI running at {url}")
+    print(f"Log file: {get_log_path()}")
     print("Press Ctrl+C to stop.")
 
     if args.open:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down LocalDesk AI...")
+        log_event("INFO", "app", "LocalDesk AI stopped by user.")
         server.shutdown()
+    finally:
+        server.server_close()
     return 0
 
 

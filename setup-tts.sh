@@ -32,13 +32,26 @@ fi
 
 mkdir -p "$VOICES_DIR"
 if [ ! -x "$VENV_DIR/bin/python" ]; then
-  echo "Creating isolated Python venv at $VENV_DIR ..."
-  python3 -m venv "$VENV_DIR"
+  PY_BIN=""
+  for cand in python3.12 python3.13 python3.14 python3.11 python3.10 python3; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] < (3,15) else 1)" >/dev/null 2>&1; then
+        PY_BIN="$cand"
+        break
+      fi
+    fi
+  done
+  if [ -z "$PY_BIN" ]; then
+    echo "ERROR: piper-tts requires Python 3.10 to 3.14 (onnxruntime lacks wheels for Python 3.15)."
+    exit 1
+  fi
+  echo "Creating isolated Python venv at $VENV_DIR using $PY_BIN ..."
+  "$PY_BIN" -m venv "$VENV_DIR"
 fi
 
 echo "Installing lightweight piper-tts[http] ..."
-"$VENV_DIR/bin/pip" install --upgrade pip
-"$VENV_DIR/bin/pip" install "piper-tts[http]"
+"$VENV_DIR/bin/python" -m pip install --upgrade pip
+"$VENV_DIR/bin/python" -m pip install "piper-tts[http]"
 
 echo "Downloading voice '$VOICE' (~60 MB) into $VOICES_DIR ..."
 "$VENV_DIR/bin/python" -m piper.download_voices --data-dir "$VOICES_DIR" "$VOICE"

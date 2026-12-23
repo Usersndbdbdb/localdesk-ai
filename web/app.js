@@ -803,93 +803,118 @@
       const decoder = new TextDecoder();
       let buffer = "";
 
+      const processRawEvent = (rawEvent) => {
+        if (!rawEvent.trim()) return;
+        let evType = "message";
+        const dataLines = [];
+        for (const line of rawEvent.split("\n")) {
+          if (!line || line.startsWith(":")) continue;
+          if (line.startsWith("event:")) evType = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length === 0) return;
+        let payload = {};
+        try {
+          payload = JSON.parse(dataLines.join("\n"));
+        } catch {
+          return;
+        }
+
+        if (evType === "session") {
+          if (payload.conversation_id) state.currentConvId = payload.conversation_id;
+        } else if (evType === "thinking") {
+          thinkingCard.status.textContent = `Thinking (${payload.model || payload.provider})...`;
+        } else if (evType === "title_updated") {
+          els.chatTitle.textContent = payload.title || "Chat";
+          loadConversations();
+        } else if (evType === "tasks_updated") {
+          loadTasks();
+        } else if (evType === "tool_start") {
+          const tc = createToolCard(payload.name, payload.arguments, "Running...");
+          toolCards.set(payload.tool_id, tc);
+        } else if (evType === "approval_required") {
+          const tc = createToolCard(payload.name, payload.arguments, "Waiting for approval");
+          const actions = document.createElement("div");
+          actions.className = "approval-actions";
+          const approveBtn = document.createElement("button");
+          approveBtn.type = "button";
+          approveBtn.className = "btn btn-primary btn-sm";
+          approveBtn.textContent = "Approve & Run";
+          const denyBtn = document.createElement("button");
+          denyBtn.type = "button";
+          denyBtn.className = "btn btn-danger-ghost btn-sm";
+          denyBtn.textContent = "Deny";
+
+          const decide = async (approved) => {
+            approveBtn.disabled = true;
+            denyBtn.disabled = true;
+            tc.status.textContent = approved ? "Running..." : "Denied";
+            try {
+              await apiJson("/api/approve", {
+                method: "POST",
+                body: JSON.stringify({ approval_id: payload.approval_id, approved }),
+              });
+            } catch (err) {
+              approveBtn.disabled = false;
+              denyBtn.disabled = false;
+              tc.status.textContent = "Approval failed";
+              showToast(`Could not submit approval: ${err.message}`, "err");
+            }
+          };
+          approveBtn.addEventListener("click", () => decide(true));
+          denyBtn.addEventListener("click", () => decide(false));
+          actions.append(approveBtn, denyBtn);
+          tc.card.appendChild(actions);
+          toolCards.set(payload.tool_id, tc);
+          scrollToBottom(true);
+        } else if (evType === "tool_result") {
+          const tc =
+            toolCards.get(payload.tool_id) ||
+            createToolCard(payload.name, payload.arguments, payload.status);
+          tc.card.querySelector(".approval-actions")?.remove();
+          tc.status.textContent = payload.status === "completed" ? "Completed" : "Denied";
+          tc.card.appendChild(buildToolOutput(payload.output || ""));
+          scrollToBottom();
+        } else if (evType === "assistant_message") {
+          thinkingCard.card.remove();
+          const replyText = payload.content || "";
+          const card = appendMessage("assistant", replyText, {
+            meta: { model: state.config?.providers?.[state.config.active_provider]?.model || "" },
+          });
+          if (els.autoSpeakToggle?.checked && replyText) {
+            speakText(replyText, card.querySelector(".speak-btn"));
+          }
+        } else if (evType === "error") {
+          thinkingCard.card.remove();
+          document.querySelectorAll(".approval-actions").forEach((el) => el.remove());
+          appendMessage("assistant", payload.message || "Unknown error", { isError: true });
+        } else if (evType === "done") {
+          if (thinkingCard.card.isConnected) thinkingCard.card.remove();
+          document.querySelectorAll(".approval-actions").forEach((el) => el.remove());
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
         let sep;
         while ((sep = buffer.indexOf("\n\n")) !== -1) {
           const rawEvent = buffer.slice(0, sep);
           buffer = buffer.slice(sep + 2);
-          let evType = "message";
-          let evData = "{}";
-          for (const line of rawEvent.split("\n")) {
-            if (line.startsWith("event:")) evType = line.slice(6).trim();
-            if (line.startsWith("data:")) evData = line.slice(5).trim();
-          }
-          let payload = {};
-          try {
-            payload = JSON.parse(evData);
-          } catch {
-            continue;
-          }
-
-          if (evType === "thinking") {
-            thinkingCard.status.textContent = `Thinking (${payload.model || payload.provider})...`;
-          } else if (evType === "title_updated") {
-            els.chatTitle.textContent = payload.title || "Chat";
-            loadConversations();
-          } else if (evType === "tasks_updated") {
-            loadTasks();
-          } else if (evType === "tool_start") {
-            const tc = createToolCard(payload.name, payload.arguments, "Running...");
-            toolCards.set(payload.tool_id, tc);
-          } else if (evType === "approval_required") {
-            const tc = createToolCard(payload.name, payload.arguments, "Waiting for approval");
-            const actions = document.createElement("div");
-            actions.className = "approval-actions";
-            const approveBtn = document.createElement("button");
-            approveBtn.type = "button";
-            approveBtn.className = "btn btn-primary btn-sm";
-            approveBtn.textContent = "Approve & Run";
-            const denyBtn = document.createElement("button");
-            denyBtn.type = "button";
-            denyBtn.className = "btn btn-danger-ghost btn-sm";
-            denyBtn.textContent = "Deny";
-
-            const decide = async (approved) => {
-              approveBtn.disabled = true;
-              denyBtn.disabled = true;
-              tc.status.textContent = approved ? "Running..." : "Denied";
-              await apiJson("/api/approve", {
-                method: "POST",
-                body: JSON.stringify({ approval_id: payload.approval_id, approved }),
-              });
-            };
-            approveBtn.addEventListener("click", () => decide(true));
-            denyBtn.addEventListener("click", () => decide(false));
-            actions.append(approveBtn, denyBtn);
-            tc.card.appendChild(actions);
-            toolCards.set(payload.tool_id, tc);
-            scrollToBottom(true);
-          } else if (evType === "tool_result") {
-            const tc =
-              toolCards.get(payload.tool_id) ||
-              createToolCard(payload.name, payload.arguments, payload.status);
-            tc.status.textContent = payload.status === "completed" ? "Completed" : "Denied";
-            tc.card.appendChild(buildToolOutput(payload.output || ""));
-            scrollToBottom();
-          } else if (evType === "assistant_message") {
-            thinkingCard.card.remove();
-            const replyText = payload.content || "";
-            const card = appendMessage("assistant", replyText, {
-              meta: { model: state.config?.providers?.[state.config.active_provider]?.model || "" },
-            });
-            if (els.autoSpeakToggle?.checked && replyText) {
-              speakText(replyText, card.querySelector(".speak-btn"));
-            }
-          } else if (evType === "error") {
-            thinkingCard.card.remove();
-            appendMessage("assistant", payload.message || "Unknown error", { isError: true });
-          } else if (evType === "done") {
-            if (thinkingCard.card.isConnected) thinkingCard.card.remove();
-          }
+          processRawEvent(rawEvent);
         }
       }
+      if (buffer.trim()) processRawEvent(buffer);
       if (thinkingCard.card.isConnected) thinkingCard.card.remove();
     } catch (err) {
       document.querySelectorAll(".thinking-dot").forEach((d) => d.closest(".tool-card")?.remove());
+      document.querySelectorAll(".approval-actions").forEach((el) => el.remove());
       if (err.name === "AbortError") {
         appendMessage("assistant", "Stopped.", { isError: false });
       } else {
@@ -898,7 +923,7 @@
     } finally {
       state.abortCtrl = null;
       setSendingUI(false);
-      await loadConversations();
+      await loadConversations().catch(() => {});
     }
   }
 

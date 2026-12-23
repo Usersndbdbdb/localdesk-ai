@@ -196,8 +196,11 @@ class LocalDeskTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
         cls.mock_llm.shutdown()
+        cls.mock_llm.server_close()
         cls.mock_gemini.shutdown()
+        cls.mock_gemini.server_close()
 
     def _req(self, path: str, method: str = "GET", data: dict | None = None, headers: dict | None = None):
         req_headers = dict(headers or {})
@@ -1168,6 +1171,186 @@ class LocalDeskTests(unittest.TestCase):
             self.assertIn('id="stt-vad-auto-stop"', settings)
             self.assertIn('id="stt-smart-continue"', settings)
             self.assertIn('id="check-ocr-btn"', settings)
+            self.assertIn('id="logs-viewer"', settings)
+            self.assertIn('href="#logs"', settings)
+
+    def test_logs_redaction_filtering_and_endpoints(self):
+        from backend.logs import clear_logs, log_event, redact_secrets
+
+        clear_logs()
+        sample = 'Bearer sk-1234567890abcdef ?key=AIzaSySecret123456 "api_key": "my-secret-value"'
+        redacted = redact_secrets(sample)
+        self.assertNotIn("sk-1234567890abcdef", redacted)
+        self.assertNotIn("AIzaSySecret123456", redacted)
+        self.assertNotIn("my-secret-value", redacted)
+
+        log_event("INFO", "agent", "Turn started with sk-1234567890abcdef")
+        log_event("ERROR", "llm", "Gemini error ?key=AIzaSySecret123456", {"api_key": "hidden-key-123"})
+        log_event("WARN", "tool", "open_app warning", "Could not find foo")
+
+        # Filter by level=ERROR
+        with self._req("/api/logs?level=ERROR") as resp:
+            self.assertEqual(resp.status, 200)
+            err_data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(err_data["matched"], 1)
+        self.assertEqual(err_data["logs"][0]["source"], "llm")
+        self.assertNotIn("AIzaSySecret123456", err_data["logs"][0]["message"])
+        self.assertNotIn("hidden-key-123", err_data["logs"][0]["details"])
+
+        # Filter by source=tool & search=open_app
+        with self._req("/api/logs?source=tool&q=open_app") as resp:
+            t_data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(t_data["matched"], 1)
+        self.assertEqual(t_data["counts"]["ERROR"], 1)
+        self.assertEqual(t_data["counts"]["WARN"], 1)
+
+        # Download plain text log
+        with self._req("/api/logs/download") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+            txt = resp.read().decode("utf-8")
+        self.assertIn("Turn started", txt)
+        self.assertNotIn("sk-1234567890abcdef", txt)
+
+        # Clear logs
+        with self._req("/api/logs", method="DELETE") as resp:
+            clr = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(clr["cleared"], 3)
+        with self._req("/api/logs") as resp:
+            after = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(after["total"], 0)
+
+    def test_security_and_stability_fixes(self):
+        import http.client
+        from unittest.mock import patch
+        from backend.agent import _extract_fallback_tool_call, _is_outside_workspace, run_agent_turn
+        from backend.config import get_config_path, load_config
+        from backend.providers import ProviderError, _friendly_connection_error, _validate_http_url
+        from backend.stt import STTError, transcribe_audio
+        from backend.tts import TTSError, synthesize_speech
+
+        # 1. Cross-port Origin & DNS-rebinding Host blocked on POST and GET /api/*
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req(
+                "/api/config/reveal",
+                method="POST",
+                data={"provider_id": "openai"},
+                headers={"Origin": "http://127.0.0.1:9999"},
+            )
+        self.assertEqual(ctx.exception.code, 403)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/config", headers={"Host": "evil.example"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 403)
+
+        # 2. Malformed JSON -> 400; invalid Content-Length -> 400; oversized -> 413
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/conversations", body="{bad", headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 400)
+
+        # 3. POST /api/tasks/{id} allowlists fields & rejects bad retries with 400 (no socket drop)
+        t = self.db.create_task(objective="Allowlist check")
+        with self._req(f"/api/tasks/{t['id']}", method="POST", data={"task_id": "hack", "status": "completed"}) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read().decode("utf-8"))["status"], "completed")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req(f"/api/tasks/{t['id']}", method="POST", data={"retries": "not-an-int"})
+        self.assertEqual(ctx.exception.code, 400)
+        # Invalid status filter returns [] instead of all tasks
+        with self._req("/api/tasks?status=bogus") as r:
+            self.assertEqual(json.loads(r.read().decode("utf-8"))["tasks"], [])
+        self.db.delete_task(t["id"])
+
+        # 4. DELETE nonexistent conversation returns 404
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/conversations/nonexistent_id_xyz", method="DELETE")
+        self.assertEqual(ctx.exception.code, 404)
+
+        # 5. read_file blocks config.json, fixes end_line=0, search_files guards --version
+        ws = tempfile.mkdtemp(prefix="localdesk_sec_ws_")
+        cfg_path = get_config_path()
+        self.assertIn("blocked", execute_tool("read_file", {"path": str(cfg_path)}, ws))
+        sample_file = Path(ws) / "lines.txt"
+        sample_file.write_text("a\nb\nc\n", encoding="utf-8")
+        self.assertEqual(execute_tool("read_file", {"path": "lines.txt", "end_line": 0}, ws), "(no lines in requested range)")
+        self.assertIn("past end of file", execute_tool("read_file", {"path": "lines.txt", "start_line": 99}, ws))
+        rg_res = execute_tool("search_files", {"pattern": "--version"}, ws)
+        self.assertNotIn("ripgrep 1", rg_res)
+        self.assertTrue(_is_outside_workspace("read_file", {"path": "/etc/hostname"}, ws))
+        self.assertFalse(_is_outside_workspace("read_file", {"path": "lines.txt"}, ws))
+
+        # 6. providers.py blocks file:// SSRF and strips query secrets
+        with self.assertRaises(ProviderError):
+            _validate_http_url("file:///etc/hostname")
+        friendly = _friendly_connection_error("https://example.com/v1?key=AIzaSECRET999", "Connection refused")
+        self.assertNotIn("AIzaSECRET999", friendly)
+
+        # 7. Strict host checks prevent leaking saved OpenAI/Gemini keys to spoofed path URLs
+        app_cfg = {"providers": {"openai": {"api_key": "sk-FAKE-OPENAI"}, "gemini": {"api_key": "AIza-FAKE-GEMINI"}}}
+        captured_hdrs = {}
+
+        class SpyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_POST(self):
+                captured_hdrs.clear()
+                captured_hdrs.update({k.lower(): v for k, v in self.headers.items()})
+                self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+                body = b"RIFF$\x00\x00\x00WAVEfmt "
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        spy = ThreadingHTTPServer(("127.0.0.1", 0), SpyHandler)
+        spy_port = spy.server_address[1]
+        threading.Thread(target=spy.serve_forever, daemon=True).start()
+        try:
+            synthesize_speech(
+                {"engine": "openai_compat", "base_url": f"http://127.0.0.1:{spy_port}/api.openai.com/v1", "api_key": ""},
+                app_cfg,
+                "hi",
+            )
+            self.assertNotIn("authorization", captured_hdrs)
+            with self.assertRaises(STTError):
+                transcribe_audio(
+                    {"engine": "openai_compat", "base_url": "file:///etc/passwd"},
+                    app_cfg,
+                    b"abc",
+                )
+            with self.assertRaises(TTSError):
+                synthesize_speech({"engine": "piper_http", "base_url": "file:///etc/passwd"}, app_cfg, "hi")
+        finally:
+            spy.shutdown()
+            spy.server_close()
+
+        # 8. Corrupt config.json is backed up before falling back to defaults
+        with tempfile.TemporaryDirectory(prefix="localdesk_corrupt_") as tmpd:
+            corrupt_path = Path(tmpd) / "config.json"
+            corrupt_path.write_text("{not valid json", encoding="utf-8")
+            with patch.dict(os.environ, {"LOCALDESK_DATA_DIR": tmpd}):
+                loaded = load_config()
+                self.assertIn("providers", loaded)
+                backups = list(Path(tmpd).glob("config.json.corrupt.*"))
+                self.assertEqual(len(backups), 1)
+
+        # 9. agent fallback tool call rejects non-string name; history keeps user message past 25 tool rows
+        self.assertEqual(_extract_fallback_tool_call('<tool_call>{"name": ["bad"], "arguments": {}}</tool_call>'), [])
+        conv = self.db.create_conversation("LongToolHistory")
+        self.db.add_message(conv["id"], "user", "ORIGINAL_USER_QUESTION")
+        for i in range(26):
+            self.db.add_message(conv["id"], "tool", f"tool output {i}")
+        seen_msgs = []
+        with patch("backend.agent.chat_completion", side_effect=lambda provider_cfg, messages, **kw: (seen_msgs.extend(messages), {"content": "ok", "tool_calls": []})[1]):
+            run_agent_turn(db=self.db, cfg=load_config(), conversation_id=conv["id"], user_message="follow up", emit=lambda *_: None, enable_tools=False)
+        self.assertTrue(any("ORIGINAL_USER_QUESTION" in m.get("content", "") for m in seen_msgs))
 
 
 if __name__ == "__main__":

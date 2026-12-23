@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from backend.agent import resolve_approval, run_agent_turn
 from backend.config import HistoryDB, load_config, redact_config, save_config
+from backend.logs import clear_logs, format_logs_text, get_logs, log_event
 from backend.ocr import OCRError, capture_and_ocr, detect_ocr_capabilities
 from backend.providers import list_ollama_models, test_provider_connection
 from backend.tools import execute_tool
@@ -35,17 +36,51 @@ CONTENT_TYPES = {
 
 _STATIC_CACHE: dict[str, tuple[float, bytes, bytes, str, str]] = {}
 _CACHE_LOCK = threading.Lock()
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_ALLOWED_TASK_UPDATE_FIELDS = {
+    "objective",
+    "status",
+    "plan",
+    "completed_steps",
+    "pending_steps",
+    "errors",
+    "retries",
+    "required_approvals",
+    "final_result",
+    "step",
+    "error",
+    "increment_retry",
+}
 
 
-def _is_local_origin(origin: str | None, host_header: str | None = None) -> bool:
+def _is_valid_host_header(host_header: str | None, server_port: int | None = None) -> bool:
+    if not host_header:
+        return True
+    parsed = urlparse(f"http://{host_header}")
+    if parsed.hostname not in _LOOPBACK_HOSTS:
+        return False
+    if server_port is not None and parsed.port is not None and parsed.port != server_port:
+        return False
+    return True
+
+
+def _is_local_origin(origin: str | None, host_header: str | None = None, server_port: int | None = None) -> bool:
+    if not _is_valid_host_header(host_header, server_port):
+        return False
     if not origin:
         return True
     parsed = urlparse(origin)
-    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return True
-    if host_header and parsed.netloc == host_header:
-        return True
-    return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.hostname not in _LOOPBACK_HOSTS:
+        return False
+    if server_port is not None and parsed.port != server_port:
+        return False
+    if host_header:
+        host_parsed = urlparse(f"http://{host_header}")
+        if parsed.netloc != host_parsed.netloc:
+            return False
+    return True
 
 
 def _load_static_cached(target: Path) -> tuple[bytes, bytes, str, str]:
@@ -57,7 +92,7 @@ def _load_static_cached(target: Path) -> tuple[bytes, bytes, str, str]:
             return cached[1], cached[2], cached[3], cached[4]
     raw = target.read_bytes()
     gz = gzip.compress(raw, compresslevel=6)
-    etag = f'"{hashlib.md5(raw).hexdigest()[:16]}"'
+    etag = f'"{hashlib.md5(raw, usedforsecurity=False).hexdigest()[:16]}"'
     ctype = CONTENT_TYPES.get(target.suffix.lower()) or (
         f"{mimetypes.guess_type(str(target))[0] or 'application/octet-stream'}; charset=utf-8"
     )
@@ -73,41 +108,65 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def _send_json(self, status: int, data: Any) -> None:
+    def _send_json(self, status: int, data: Any, close_conn: bool = False) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if close_conn:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, status: int, data: bytes, content_type: str) -> None:
+    def _send_bytes(self, status: int, data: bytes, content_type: str, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json_body(self, max_bytes: int = 2_000_000) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
+    def _read_json_body(self, max_bytes: int = 2_000_000) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len.strip() == "":
+            return {}
+        try:
+            length = int(raw_len.strip())
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header."}, close_conn=True)
+            return None
+        if length < 0:
+            self._send_json(400, {"error": "Invalid negative Content-Length header."}, close_conn=True)
+            return None
+        if length == 0:
             return {}
         if length > max_bytes:
-            return {}
+            self._send_json(413, {"error": f"Request body too large (max {max_bytes} bytes)."}, close_conn=True)
+            return None
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
         except json.JSONDecodeError:
-            return {}
+            self._send_json(400, {"error": "Malformed JSON request body."})
+            return None
+        if not isinstance(parsed, dict):
+            self._send_json(400, {"error": "JSON body must be an object."})
+            return None
+        return parsed
 
     def _check_origin(self) -> bool:
+        server_port = self.server.server_address[1] if hasattr(self.server, "server_address") else None
         origin = self.headers.get("Origin")
-        if not _is_local_origin(origin, self.headers.get("Host")):
+        host_header = self.headers.get("Host")
+        if not _is_local_origin(origin, host_header, server_port=server_port):
+            log_event("WARN", "server", f"Blocked cross-origin/invalid-host request (Host={host_header}, Origin={origin})")
             self._send_json(403, {"error": "Cross-origin requests are blocked for security."})
             return False
         return True
@@ -156,6 +215,9 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                 self._serve_static(path)
             return
 
+        if path.startswith("/api/") and not self._check_origin():
+            return
+
         if path == "/api/health":
             cfg = load_config()
             sys_txt = execute_tool("system_info", {}, cfg.get("workspace_dir", "."))
@@ -195,9 +257,10 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
             engine = stt_cfg.get("engine")
             base_url = stt_cfg.get("base_url") or ""
             whisper_url = base_url if engine == "whisper_http" and base_url else "http://127.0.0.1:5001/v1"
+            compat_host = (urlparse(base_url).hostname or "").lower() if base_url else ""
             compat_url = (
                 base_url
-                if engine == "openai_compat" and base_url and "api.openai.com" not in base_url
+                if engine == "openai_compat" and base_url and compat_host != "api.openai.com"
                 else "http://127.0.0.1:8080/v1"
             )
             self._send_json(200, detect_local_stt(whisper_url=whisper_url, compat_url=compat_url))
@@ -205,6 +268,34 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ocr/status":
             self._send_json(200, detect_ocr_capabilities())
+            return
+
+        if path == "/api/logs":
+            qs = parse_qs(parsed.query)
+            level = (qs.get("level") or [None])[0]
+            source = (qs.get("source") or [None])[0]
+            search = (qs.get("q") or [None])[0]
+            raw_limit = (qs.get("limit") or ["200"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                limit = 200
+            self._send_json(200, get_logs(level=level, source=source, search=search, limit=limit))
+            return
+
+        if path == "/api/logs/download":
+            qs = parse_qs(parsed.query)
+            level = (qs.get("level") or [None])[0]
+            source = (qs.get("source") or [None])[0]
+            search = (qs.get("q") or [None])[0]
+            data = get_logs(level=level, source=source, search=search, limit=500)
+            txt = format_logs_text(list(reversed(data["logs"]))).encode("utf-8")
+            self._send_bytes(
+                200,
+                txt,
+                "text/plain; charset=utf-8",
+                extra_headers={"Content-Disposition": 'attachment; filename="localdesk.log"'},
+            )
             return
 
         if path == "/api/conversations":
@@ -236,6 +327,8 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         path = parsed.path
         body_limit = 24_000_000 if path == "/api/stt/transcribe" else 2_000_000
         body = self._read_json_body(max_bytes=body_limit)
+        if body is None:
+            return
 
         if path == "/api/config":
             cfg = load_config()
@@ -312,6 +405,12 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                     s_cfg["api_key"] = s_in["api_key"].strip()
 
             save_config(cfg)
+            log_event(
+                "INFO",
+                "config",
+                f"Settings saved (provider={cfg.get('active_provider')}, mode={cfg.get('execution_mode')}, "
+                f"tts={((cfg.get('tts') or {}).get('engine'))}, stt={((cfg.get('stt') or {}).get('engine'))})",
+            )
             self._send_json(200, redact_config(cfg))
             return
 
@@ -464,7 +563,12 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "tasks":
             tid = parts[2]
-            task = self.db.update_task(tid, **body)
+            filtered_updates = {k: v for k, v in body.items() if k in _ALLOWED_TASK_UPDATE_FIELDS}
+            try:
+                task = self.db.update_task(tid, **filtered_updates)
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             if not task:
                 self._send_json(404, {"error": "Task not found"})
                 return
@@ -490,8 +594,14 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
 
+        if parts == ["api", "logs"]:
+            removed = clear_logs()
+            self._send_json(200, {"cleared": removed})
+            return
+
         if parts == ["api", "conversations"]:
             count = self.db.clear_all_conversations()
+            log_event("INFO", "server", f"Cleared all conversations ({count}).")
             self._send_json(200, {"cleared": count})
             return
 
@@ -516,8 +626,11 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "conversations":
             cid = parts[2]
+            if not self.db.get_conversation(cid):
+                self._send_json(404, {"error": "Conversation not found", "ok": False})
+                return
             self.db.delete_conversation(cid)
-            self._send_json(200, {"deleted": cid})
+            self._send_json(200, {"deleted": cid, "ok": True})
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -554,6 +667,7 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
                     cancel_event=cancel_event,
                 )
             except Exception as exc:
+                log_event("ERROR", "server", f"Unhandled agent error: {exc}")
                 emit("error", {"message": f"Internal error: {exc}"})
                 emit("done", {})
             finally:
@@ -577,13 +691,19 @@ class LocalDeskHandler(BaseHTTPRequestHandler):
 
         try:
             while True:
-                item = ev_queue.get()
+                try:
+                    item = ev_queue.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
                 if item is None:
                     break
                 ev_type, data = item
                 write_sse(ev_type, data)
         except (BrokenPipeError, ConnectionResetError, OSError):
             cancel_event.set()
+            log_event("INFO", "server", "SSE client disconnected; cancellation signaled.")
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, db: HistoryDB | None = None) -> ThreadingHTTPServer:

@@ -778,12 +778,26 @@ def execute_tool(
 
         if name == "read_file":
             target = _resolve_path(args.get("path"), workspace_dir)
+            from backend.config import get_config_path
+
+            if target == get_config_path().resolve() or (
+                target.name.lower() == "config.json" and "localdesk-ai" in str(target).lower()
+            ):
+                return "Error: Reading LocalDesk AI's config.json is blocked to protect saved API keys."
             if not target.exists() or not target.is_file():
                 return f"Error: File not found: {target}"
             text = target.read_text(encoding="utf-8", errors="replace")
             lines = text.splitlines()
-            start = max(1, int(args.get("start_line") or 1))
-            end = int(args.get("end_line") or len(lines))
+            start = max(1, int(args["start_line"])) if args.get("start_line") is not None else 1
+            if start > len(lines) and lines:
+                return f"(start_line {start} is past end of file; total lines: {len(lines)})"
+            if args.get("end_line") is not None:
+                raw_end = int(args["end_line"])
+                if raw_end <= 0:
+                    return "(no lines in requested range)"
+                end = min(len(lines), max(start - 1, raw_end))
+            else:
+                end = len(lines)
             slice_lines = lines[start - 1 : end]
             joined = "\n".join(f"{i}: {line}" for i, line in enumerate(slice_lines, start=start))
             if len(joined) > 12000:
@@ -794,7 +808,9 @@ def execute_tool(
             target = _resolve_path(args.get("path"), workspace_dir)
             content = str(args.get("content", ""))
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+            tmp.write_text(content, encoding="utf-8")
+            tmp.replace(target)
             return f"Wrote {len(content)} characters to {target}"
 
         if name == "search_files":
@@ -807,13 +823,17 @@ def execute_tool(
             rg = shutil.which("rg")
             if rg:
                 proc = subprocess.run(
-                    [rg, "-n", "--max-count", "50", pattern, str(target)],
+                    [rg, "-n", "--max-count", "50", "--", pattern, str(target)],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    stdin=subprocess.DEVNULL,
                     timeout=15,
                 )
+                if proc.returncode == 2:
+                    err = (proc.stderr or "").strip()
+                    return f"Error: Invalid search pattern: {err[:400]}"
                 out = proc.stdout.strip()
                 return out[:8000] if out else "No matches found."
             matches: list[str] = []
@@ -850,6 +870,7 @@ def execute_tool(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                stdin=subprocess.DEVNULL,
                 timeout=timeout,
             )
             out = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")

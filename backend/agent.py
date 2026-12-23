@@ -7,9 +7,11 @@ import platform
 import re
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from backend.config import HistoryDB
+from backend.logs import log_event
 from backend.providers import ProviderError, chat_completion
 from backend.tools import TOOL_SCHEMAS, execute_tool, is_read_only_tool
 
@@ -59,6 +61,21 @@ def _wait_for_approval(
             _PENDING_APPROVALS.pop(approval_id, None)
 
 
+def _is_outside_workspace(tname: str, targs: dict[str, Any], workspace_dir: str) -> bool:
+    if tname not in ("list_dir", "read_file", "search_files"):
+        return False
+    raw_path = str(targs.get("path") or "").strip()
+    if not raw_path:
+        return False
+    try:
+        base = Path(workspace_dir).expanduser().resolve()
+        p = Path(raw_path).expanduser()
+        target = p.resolve() if p.is_absolute() else (base / p).resolve()
+        return not target.is_relative_to(base)
+    except Exception:
+        return True
+
+
 def _extract_fallback_tool_call(text: str) -> list[dict[str, Any]]:
     """Parse JSON tool calls emitted as text by small local models without native tool support."""
     if not text:
@@ -70,9 +87,9 @@ def _extract_fallback_tool_call(text: str) -> list[dict[str, Any]]:
         data = json.loads(match.group(1))
         name = data.get("name") or data.get("tool")
         args = data.get("arguments") or data.get("args") or {}
-        if name and isinstance(args, dict):
-            return [{"id": str(uuid.uuid4())[:8], "name": name, "arguments": args}]
-    except json.JSONDecodeError:
+        if isinstance(name, str) and name.strip() and isinstance(args, dict):
+            return [{"id": str(uuid.uuid4())[:8], "name": name.strip(), "arguments": args}]
+    except (json.JSONDecodeError, AttributeError):
         pass
     return []
 
@@ -99,6 +116,7 @@ def run_agent_turn(
     provider_id = cfg.get("active_provider", "ollama")
     provider_cfg = (cfg.get("providers") or {}).get(provider_id)
     if not provider_cfg:
+        log_event("ERROR", "agent", f"Unknown provider: {provider_id}")
         emit("error", {"message": f"Unknown provider: {provider_id}"})
         emit("done", {})
         return
@@ -130,21 +148,30 @@ def run_agent_turn(
         except Exception:
             pass
 
-    # Keep recent conversation history compact so small local LLMs stay fast on 12 GB RAM
-    history = db.get_messages(conversation_id)[-24:]
+    # Filter user/assistant FIRST so heavy tool rows never crowd out the user's question
+    all_history = [h for h in db.get_messages(conversation_id) if h["role"] in ("user", "assistant")]
+    history = all_history[-24:]
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for h in history:
-        if h["role"] in ("user", "assistant"):
-            llm_messages.append({"role": h["role"], "content": h["content"]})
+        llm_messages.append({"role": h["role"], "content": h["content"]})
 
     tools = TOOL_SCHEMAS if enable_tools else None
+    raw_steps = cfg.get("max_steps", 8)
     try:
-        max_steps = max(1, min(50, int(cfg.get("max_steps", 8) or 8)))
+        max_steps = max(1, min(50, 8 if raw_steps is None else int(raw_steps)))
     except (TypeError, ValueError):
         max_steps = 8
 
+    log_event(
+        "INFO",
+        "agent",
+        f"Turn started (provider={provider_id}, model={provider_cfg.get('model', '')}, tools={enable_tools})",
+        {"conversation_id": conversation_id, "execution_mode": execution_mode, "max_steps": max_steps},
+    )
+
     for _step in range(max_steps):
         if cancel_event and cancel_event.is_set():
+            log_event("INFO", "agent", "Turn cancelled by client.")
             emit("done", {"cancelled": True})
             return
 
@@ -156,14 +183,21 @@ def run_agent_turn(
             },
         )
         try:
+            temp = float(cfg["temperature"]) if cfg.get("temperature") is not None else 0.3
+            max_tok = int(cfg["max_tokens"]) if cfg.get("max_tokens") is not None else 2048
+        except (TypeError, ValueError):
+            temp, max_tok = 0.3, 2048
+
+        try:
             resp = chat_completion(
                 provider_cfg=provider_cfg,
                 messages=llm_messages,
                 tools=tools,
-                temperature=float(cfg.get("temperature", 0.3)),
-                max_tokens=int(cfg.get("max_tokens", 2048)),
+                temperature=temp,
+                max_tokens=max_tok,
             )
         except ProviderError as exc:
+            log_event("ERROR", "agent", f"Provider error ({provider_id}): {exc}")
             emit("error", {"message": str(exc)})
             emit("done", {})
             return
@@ -185,6 +219,7 @@ def run_agent_turn(
                 content,
                 meta={"provider": provider_id, "model": provider_cfg.get("model", "")},
             )
+            log_event("INFO", "agent", f"Turn finished ({len(content)} chars).")
             emit("assistant_message", {"content": content})
             emit("done", {})
             return
@@ -209,13 +244,17 @@ def run_agent_turn(
             tid = tc.get("id") or str(uuid.uuid4())[:8]
 
             is_destructive_task_op = tname == "manage_task" and str(targs.get("action") or "").strip() == "delete"
-            needs_approval = execution_mode != "auto" and (not is_read_only_tool(tname) or is_destructive_task_op)
+            outside_ws = _is_outside_workspace(tname, targs, workspace_dir)
+            needs_approval = execution_mode != "auto" and (
+                not is_read_only_tool(tname) or is_destructive_task_op or outside_ws
+            )
             approved = True
 
             if needs_approval:
                 approval_id = str(uuid.uuid4())
                 ev = _register_approval(approval_id)
                 try:
+                    log_event("INFO", "tool", f"Approval requested: {tname}", targs)
                     emit(
                         "approval_required",
                         {
@@ -238,11 +277,14 @@ def run_agent_turn(
             if approved:
                 result = execute_tool(tname, targs, workspace_dir, db=db, conversation_id=conversation_id)
                 status = "completed"
+                lv = "WARN" if result.startswith("Error") else "INFO"
+                log_event(lv, "tool", f"Tool {tname} -> {status}", result[:600])
                 if tname == "manage_task":
                     emit("tasks_updated", {"task_id": targs.get("task_id", "")})
             else:
                 result = "User denied permission to run this action."
                 status = "denied"
+                log_event("WARN", "tool", f"Tool {tname} denied by user or timed out", targs)
 
             emit(
                 "tool_result",
@@ -271,6 +313,7 @@ def run_agent_turn(
             llm_messages.append(tool_ctx)
 
     final_msg = f"Reached the maximum of {max_steps} tool steps for this turn. Let me know if you want me to continue (or raise Max Steps in Advanced settings)."
+    log_event("WARN", "agent", f"Reached max_steps={max_steps}")
     db.add_message(conversation_id, "assistant", final_msg)
     emit("assistant_message", {"content": final_msg})
     emit("done", {})

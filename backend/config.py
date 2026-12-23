@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from backend.logs import log_event
 from backend.stt import DEFAULT_STT_CONFIG
 from backend.tts import DEFAULT_TTS_CONFIG
 
@@ -127,7 +128,16 @@ def load_config() -> dict[str, Any]:
         try:
             with cfg_path.open("r", encoding="utf-8") as f:
                 loaded = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError as exc:
+            backup = cfg_path.with_name(f"{cfg_path.name}.corrupt.{int(time.time())}")
+            try:
+                cfg_path.replace(backup)
+                log_event("ERROR", "config", f"Corrupted config.json backed up to {backup.name}: {exc}")
+            except OSError:
+                log_event("ERROR", "config", f"Corrupted config.json could not be parsed: {exc}")
+            return default_cfg
+        except OSError as exc:
+            log_event("ERROR", "config", f"Failed to read config.json: {exc}")
             return default_cfg
 
         if not isinstance(loaded, dict):
@@ -173,7 +183,7 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> None:
     with _CONFIG_LOCK:
         cfg_path = get_config_path()
-        tmp_path = cfg_path.with_suffix(".tmp")
+        tmp_path = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.flush()
@@ -473,8 +483,10 @@ class HistoryDB:
 
     def list_tasks(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         safe_limit = max(1, min(200, int(limit or 100)))
+        if status and status not in self.VALID_TASK_STATUSES:
+            return []
         with self._connect() as conn:
-            if status and status in self.VALID_TASK_STATUSES:
+            if status:
                 rows = conn.execute(
                     "SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
                     (status, safe_limit),
@@ -503,65 +515,66 @@ class HistoryDB:
         return [self._decode_task(r) for r in rows]
 
     def update_task(self, task_id: str, **updates: Any) -> dict[str, Any] | None:
-        current = self.get_task(task_id)
-        if not current:
-            return None
+        with self._lock:
+            current = self.get_task(task_id)
+            if not current:
+                return None
 
-        objective = str(updates["objective"]).strip()[:500] if "objective" in updates and updates["objective"] is not None else current["objective"]
-        if not objective:
-            objective = current["objective"]
-        status = current["status"]
-        if "status" in updates and updates["status"] in self.VALID_TASK_STATUSES:
-            status = updates["status"]
+            objective = str(updates["objective"]).strip()[:500] if "objective" in updates and updates["objective"] is not None else current["objective"]
+            if not objective:
+                objective = current["objective"]
+            status = current["status"]
+            if "status" in updates and updates["status"] in self.VALID_TASK_STATUSES:
+                status = updates["status"]
 
-        plan = self._clean_str_list(updates["plan"]) if "plan" in updates and updates["plan"] is not None else list(current["plan"])
-        completed = self._clean_str_list(updates["completed_steps"]) if "completed_steps" in updates and updates["completed_steps"] is not None else list(current["completed_steps"])
-        pending = self._clean_str_list(updates["pending_steps"]) if "pending_steps" in updates and updates["pending_steps"] is not None else list(current["pending_steps"])
-        errors = self._clean_str_list(updates["errors"]) if "errors" in updates and updates["errors"] is not None else list(current["errors"])
-        approvals = self._clean_str_list(updates["required_approvals"]) if "required_approvals" in updates and updates["required_approvals"] is not None else list(current["required_approvals"])
-        retries = max(0, int(updates["retries"])) if "retries" in updates and updates["retries"] is not None else int(current["retries"])
-        final_result = str(updates["final_result"])[:4000] if "final_result" in updates and updates["final_result"] is not None else current["final_result"]
+            plan = self._clean_str_list(updates["plan"]) if "plan" in updates and updates["plan"] is not None else list(current["plan"])
+            completed = self._clean_str_list(updates["completed_steps"]) if "completed_steps" in updates and updates["completed_steps"] is not None else list(current["completed_steps"])
+            pending = self._clean_str_list(updates["pending_steps"]) if "pending_steps" in updates and updates["pending_steps"] is not None else list(current["pending_steps"])
+            errors = self._clean_str_list(updates["errors"]) if "errors" in updates and updates["errors"] is not None else list(current["errors"])
+            approvals = self._clean_str_list(updates["required_approvals"]) if "required_approvals" in updates and updates["required_approvals"] is not None else list(current["required_approvals"])
+            retries = max(0, int(updates["retries"])) if "retries" in updates and updates["retries"] is not None else int(current["retries"])
+            final_result = str(updates["final_result"])[:4000] if "final_result" in updates and updates["final_result"] is not None else current["final_result"]
 
-        if updates.get("step"):
-            step_txt = str(updates["step"]).strip()
-            if step_txt:
-                if step_txt not in completed:
-                    completed.append(step_txt)
-                pending = [p for p in pending if p.lower() != step_txt.lower()]
+            if updates.get("step"):
+                step_txt = str(updates["step"]).strip()
+                if step_txt:
+                    if step_txt not in completed:
+                        completed.append(step_txt)
+                    pending = [p for p in pending if p.lower() != step_txt.lower()]
 
-        if updates.get("error"):
-            err_txt = str(updates["error"]).strip()
-            if err_txt:
-                errors.append(err_txt[:1000])
+            if updates.get("error"):
+                err_txt = str(updates["error"]).strip()
+                if err_txt:
+                    errors.append(err_txt[:1000])
 
-        if updates.get("increment_retry"):
-            retries += 1
+            if updates.get("increment_retry"):
+                retries += 1
 
-        now = time.time()
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE tasks
-                SET objective = ?, status = ?, plan = ?, completed_steps = ?,
-                    pending_steps = ?, errors = ?, retries = ?, required_approvals = ?,
-                    final_result = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    objective,
-                    status,
-                    json.dumps(plan),
-                    json.dumps(completed),
-                    json.dumps(pending),
-                    json.dumps(errors),
-                    retries,
-                    json.dumps(approvals),
-                    final_result,
-                    now,
-                    task_id,
-                ),
-            )
-        return self.get_task(task_id)
+            now = time.time()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET objective = ?, status = ?, plan = ?, completed_steps = ?,
+                        pending_steps = ?, errors = ?, retries = ?, required_approvals = ?,
+                        final_result = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        objective,
+                        status,
+                        json.dumps(plan),
+                        json.dumps(completed),
+                        json.dumps(pending),
+                        json.dumps(errors),
+                        retries,
+                        json.dumps(approvals),
+                        final_result,
+                        now,
+                        task_id,
+                    ),
+                )
+            return self.get_task(task_id)
 
     def delete_task(self, task_id: str) -> bool:
         with self._lock, self._connect() as conn:
