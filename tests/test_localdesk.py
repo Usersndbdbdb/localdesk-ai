@@ -914,6 +914,117 @@ class LocalDeskTests(unittest.TestCase):
         finally:
             mock_stt.shutdown()
 
+    def test_open_app_validation_fallbacks_and_agent_prompt(self):
+        from unittest.mock import patch
+        from backend.agent import run_agent_turn
+        from backend.tools import is_read_only_tool
+
+        # 1. open_app must remain approval-gated (NOT read-only)
+        self.assertFalse(is_read_only_tool("open_app"))
+
+        ws = tempfile.mkdtemp(prefix="localdesk_open_ws_")
+        # Create a folder named "code" to ensure bare alias beats workspace entry
+        (Path(ws) / "code").mkdir()
+
+        # 2. Validation: empty, control chars, and unsafe URI schemes rejected
+        self.assertIn("Error: target is required", execute_tool("open_app", {"target": "   "}, ws))
+        self.assertIn("invalid control characters", execute_tool("open_app", {"target": "notepad\nwhoami"}, ws))
+        self.assertIn("Unsupported URI scheme", execute_tool("open_app", {"target": "javascript:alert(1)"}, ws))
+        self.assertIn("Unsupported URI scheme", execute_tool("open_app", {"target": "file:///etc/passwd"}, ws))
+
+        # 3. Safe web URL on Linux uses webbrowser.open
+        with (
+            patch("backend.tools.platform.system", return_value="Linux"),
+            patch("backend.tools.webbrowser.open", return_value=True) as mock_wb,
+        ):
+            out = execute_tool("open_app", {"target": "https://example.com"}, ws)
+            self.assertEqual(out, "Opened: https://example.com")
+            mock_wb.assert_called_once_with("https://example.com")
+
+        # 4. Linux alias launches detached (shell=False, start_new_session=True, DEVNULL) and beats ./code dir
+        with (
+            patch("backend.tools.platform.system", return_value="Linux"),
+            patch("backend.tools.shutil.which", side_effect=lambda cmd: "/usr/bin/code" if cmd == "code" else None),
+            patch("backend.tools.subprocess.Popen") as mock_popen,
+        ):
+            out = execute_tool("open_app", {"target": "code", "args": ["--new-window"]}, ws)
+            self.assertIn("Launched: code (/usr/bin/code)", out)
+            mock_popen.assert_called_once()
+            argv, kwargs = mock_popen.call_args.args[0], mock_popen.call_args.kwargs
+            self.assertEqual(argv, ["/usr/bin/code", "--new-window"])
+            self.assertFalse(kwargs["shell"])
+            self.assertTrue(kwargs["start_new_session"])
+
+        # 5. Windows: web URL, alias PATH lookup, Start Menu .lnk fallback, UWP fallback, alias URI OSError fallback, missing app
+        with (
+            patch("backend.tools.platform.system", return_value="Windows"),
+            patch.object(os, "startfile", create=True) as mock_start,
+            patch("backend.tools.shutil.which", side_effect=lambda cmd: r"C:\Windows\System32\calc.exe" if cmd == "calc.exe" else None),
+            patch("backend.tools._win_find_app_path_registry", return_value=None),
+            patch("backend.tools._win_find_start_menu_shortcuts", return_value=(None, [])),
+            patch("backend.tools._win_find_uwp_app_id", return_value=None),
+        ):
+            self.assertEqual(execute_tool("open_app", {"target": "https://example.com"}, ws), "Opened: https://example.com")
+            mock_start.assert_called_with("https://example.com")
+
+            out_calc = execute_tool("open_app", {"target": "calculator"}, ws)
+            self.assertIn(r"C:\Windows\System32\calc.exe", out_calc)
+            mock_start.assert_called_with(r"C:\Windows\System32\calc.exe")
+
+            self.assertIn("Could not find application 'NonExistentXYZ'", execute_tool("open_app", {"target": "NonExistentXYZ"}, ws))
+
+        fake_lnk = Path(ws) / "Spotify.lnk"
+        with (
+            patch("backend.tools.platform.system", return_value="Windows"),
+            patch.object(os, "startfile", create=True) as mock_start,
+            patch("backend.tools.shutil.which", return_value=None),
+            patch("backend.tools._win_find_app_path_registry", return_value=None),
+            patch("backend.tools._win_find_start_menu_shortcuts", return_value=(fake_lnk, [])),
+        ):
+            out_lnk = execute_tool("open_app", {"target": "My Music"}, ws)
+            self.assertIn("Launched: Spotify", out_lnk)
+            mock_start.assert_called_once_with(str(fake_lnk))
+
+        def fail_protocol(target):
+            if target == "whatsapp:":
+                raise OSError("No app associated with protocol")
+
+        with (
+            patch("backend.tools.platform.system", return_value="Windows"),
+            patch.object(os, "startfile", side_effect=fail_protocol, create=True) as mock_start,
+            patch("backend.tools.shutil.which", return_value=None),
+            patch("backend.tools._win_find_app_path_registry", return_value=None),
+            patch("backend.tools._win_find_start_menu_shortcuts", return_value=(None, [])),
+            patch("backend.tools._win_find_uwp_app_id", return_value="5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+        ):
+            out_uwp = execute_tool("open_app", {"target": "whatsapp"}, ws)
+            self.assertIn("Launched Store app: whatsapp", out_uwp)
+            mock_start.assert_any_call(r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")
+
+        # 6. Verify run_agent_turn injects open_app instruction into system prompt when enable_tools=True
+        captured_messages: list[dict] = []
+        captured_tools: list[dict] = []
+
+        def fake_chat_completion(provider_cfg, messages, tools=None, temperature=0.3, max_tokens=2048):
+            captured_messages.extend(messages)
+            captured_tools.extend(tools or [])
+            return {"content": "ok", "tool_calls": []}
+
+        conv = self.db.create_conversation("OpenApp Prompt Check")
+        with patch("backend.agent.chat_completion", side_effect=fake_chat_completion):
+            run_agent_turn(
+                db=self.db,
+                cfg=load_config(),
+                conversation_id=conv["id"],
+                user_message="Open Chrome",
+                emit=lambda *_: None,
+                enable_tools=True,
+            )
+        sys_msg = next(m["content"] for m in captured_messages if m["role"] == "system")
+        self.assertIn("open_app", sys_msg)
+        self.assertIn("ALWAYS use `open_app` instead of `run_shell`", sys_msg)
+        self.assertIn("open_app", [t["function"]["name"] for t in captured_tools])
+
 
 if __name__ == "__main__":
     unittest.main()

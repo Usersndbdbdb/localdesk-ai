@@ -3,9 +3,9 @@
 An ultra-lightweight (~25 MB RAM, zero external Python dependencies) AI assistant for **Linux & Windows Desktop** that supports:
 - **Offline Local LLMs** via **Ollama** or **LM Studio / llama.cpp** (ideal for 12 GB RAM PCs)
 - **Cloud API Keys**: **OpenAI**, **Anthropic (Claude)**, **Google Gemini** (with full `thoughtSignature` tool-calling support), **OpenRouter**, or any **Custom OpenAI-Compatible** endpoint
-- **Chat + Real Desktop Work**: Reads/writes files, lists/searches directories, checks system specs (Linux `/proc/meminfo` & Windows `GlobalMemoryStatusEx`), and runs shell commands (`bash` on Linux/macOS, PowerShell on Windows) — with **Ask Before Running (Safe)** approval prompts or **Auto-Run** mode.
+- **Chat + Real Desktop Work**: Launches desktop software, files, folders, and websites non-blockingly (`open_app` — supports Windows aliases, Registry App Paths, Start Menu `.lnk` shortcuts, Store/UWP apps, plus Linux `PATH`/`.desktop`), reads/writes files, lists/searches directories, checks system specs (Linux `/proc/meminfo` & Windows `GlobalMemoryStatusEx`), and runs shell commands (`bash` on Linux/macOS, PowerShell on Windows) — with **Ask Before Running (Safe)** approval prompts or **Auto-Run** mode.
 - **Persistent Tasks & Configurable Tool Steps**: SQLite-backed `tasks` table (`manage_task` / `list_tasks` tools) survives app restarts and chat deletion, tracking status, plan, completed/pending steps, errors, retries, and required approvals. View/filter/clear tasks from the top-bar **Tasks** panel, and adjust **Max Tool Steps per Turn (1–50)** in **Settings → Advanced**.
-- **Polished Web UI**: Clear Chat / Clear All dialogs, chat search, API key saved badge with Show/Test/Remove controls (keys stay saved locally in `config.json`), copy buttons for replies & code blocks, Stop button, gzip/ETag caching, and responsive light/dark design.
+- **Polished Web UI & Dedicated `/settings` Page**: Clear Chat / Clear All dialogs, chat search, full-page `/settings` for API keys, providers, TTS, STT & advanced options (keys stay saved locally in `config.json`, with Show/Test/Remove controls), copy buttons for replies & code blocks, Stop button, gzip/ETag caching, and responsive light/dark design.
 
 ## Quick Start
 

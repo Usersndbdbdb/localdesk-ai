@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import re
 import shutil
 import subprocess
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +99,28 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "timeout": {"type": "integer", "description": "Timeout in seconds (default 30, max 120)."},
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Launch a desktop application/software, open a file or folder, or open a website URL in a detached window (non-blocking). Use this instead of run_shell whenever the user asks to open an app, software, folder, file, or website.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "App name (e.g. 'chrome', 'notepad', 'calculator', 'vscode', 'spotify', 'explorer', 'settings'), executable/file/folder path, or URL ('https://...').",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional arguments to pass to the application (e.g. a file path or URL).",
+                    },
+                },
+                "required": ["target"],
             },
         },
     },
@@ -285,6 +309,294 @@ def _format_task(t: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_SAFE_URI_RE = re.compile(
+    r"^(https?|mailto|ms-settings|ms-screenclip|ms-photos|ms-clock|whatsapp|calculator):",
+    re.IGNORECASE,
+)
+
+_WINDOWS_APP_ALIASES: dict[str, list[str]] = {
+    "notepad": ["notepad.exe"],
+    "calc": ["calc.exe"],
+    "calculator": ["calc.exe"],
+    "paint": ["mspaint.exe"],
+    "mspaint": ["mspaint.exe"],
+    "cmd": ["cmd.exe"],
+    "command prompt": ["cmd.exe"],
+    "powershell": ["powershell.exe"],
+    "terminal": ["wt.exe", "powershell.exe"],
+    "windows terminal": ["wt.exe", "powershell.exe"],
+    "explorer": ["explorer.exe"],
+    "file explorer": ["explorer.exe"],
+    "files": ["explorer.exe"],
+    "task manager": ["taskmgr.exe"],
+    "taskmgr": ["taskmgr.exe"],
+    "control panel": ["control.exe"],
+    "settings": ["ms-settings:"],
+    "windows settings": ["ms-settings:"],
+    "snipping tool": ["SnippingTool.exe", "ms-screenclip:"],
+    "chrome": ["chrome.exe"],
+    "google chrome": ["chrome.exe"],
+    "edge": ["msedge.exe"],
+    "microsoft edge": ["msedge.exe"],
+    "firefox": ["firefox.exe"],
+    "brave": ["brave.exe"],
+    "vscode": ["Code.exe", "code.cmd"],
+    "vs code": ["Code.exe", "code.cmd"],
+    "visual studio code": ["Code.exe", "code.cmd"],
+    "code": ["Code.exe", "code.cmd"],
+    "vlc": ["vlc.exe"],
+    "discord": ["Discord.exe"],
+    "spotify": ["Spotify.exe"],
+    "telegram": ["Telegram.exe"],
+    "whatsapp": ["whatsapp:"],
+    "word": ["winword.exe"],
+    "excel": ["excel.exe"],
+    "powerpoint": ["powerpnt.exe"],
+    "obs": ["obs64.exe"],
+    "obs studio": ["obs64.exe"],
+}
+
+_POSIX_APP_ALIASES: dict[str, list[str]] = {
+    "chrome": ["google-chrome", "chromium", "chromium-browser"],
+    "google chrome": ["google-chrome", "chromium", "chromium-browser"],
+    "firefox": ["firefox"],
+    "brave": ["brave-browser", "brave"],
+    "edge": ["microsoft-edge"],
+    "vscode": ["code"],
+    "vs code": ["code"],
+    "visual studio code": ["code"],
+    "code": ["code"],
+    "calculator": ["gnome-calculator", "kcalc", "galculator", "xcalc"],
+    "calc": ["gnome-calculator", "kcalc", "galculator", "xcalc"],
+    "terminal": ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty"],
+    "files": ["nautilus", "dolphin", "thunar", "nemo", "xdg-open"],
+    "explorer": ["nautilus", "dolphin", "thunar", "nemo", "xdg-open"],
+    "vlc": ["vlc"],
+    "spotify": ["spotify"],
+    "discord": ["discord"],
+    "telegram": ["telegram-desktop", "Telegram"],
+    "notepad": ["gedit", "kate", "mousepad", "xed", "nano"],
+    "settings": ["gnome-control-center", "systemsettings"],
+}
+
+
+def _spawn_detached(argv: list[str], cwd: str | None = None) -> None:
+    kwargs: dict[str, Any] = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "cwd": cwd if cwd and os.path.isdir(cwd) else None,
+    }
+    if platform.system() == "Windows":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        kwargs["creationflags"] = flags
+        kwargs["close_fds"] = True
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(argv, **kwargs)
+
+
+def _win_find_app_path_registry(exe_name: str) -> str | None:
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    name = exe_name if exe_name.lower().endswith(".exe") else f"{exe_name}.exe"
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{name}"
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, "")
+                if val and os.path.isfile(str(val).strip('"')):
+                    return str(val).strip('"')
+        except OSError:
+            continue
+    return None
+
+
+def _win_find_start_menu_shortcuts(query: str) -> tuple[Path | None, list[str]]:
+    q = query.strip().lower()
+    dirs = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+    ]
+    exact: list[Path] = []
+    partial: list[Path] = []
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        try:
+            for lnk in base.rglob("*.lnk"):
+                stem = lnk.stem.lower()
+                if "uninstall" in stem:
+                    continue
+                if stem == q:
+                    exact.append(lnk)
+                elif q in stem:
+                    partial.append(lnk)
+        except OSError:
+            continue
+    if exact:
+        return exact[0], []
+    if partial:
+        partial.sort(key=lambda p: len(p.stem))
+        return partial[0], [p.stem for p in partial[:5]]
+    return None, []
+
+
+def _win_find_uwp_app_id(query: str) -> str | None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        return None
+    env = dict(os.environ)
+    env["LOCALDESK_APP_QUERY"] = query.strip().lower()
+    ps_script = (
+        "$q = $env:LOCALDESK_APP_QUERY; "
+        "$apps = Get-StartApps | Where-Object { $_.Name -and $_.AppID }; "
+        "$m = $apps | Where-Object { $_.Name.ToLower() -eq $q } | Select-Object -First 1; "
+        "if (-not $m) { $m = $apps | Where-Object { $_.Name.ToLower().Contains($q) } | Select-Object -First 1 }; "
+        "if ($m) { Write-Output $m.AppID }"
+    )
+    try:
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+        app_id = (proc.stdout or "").strip().splitlines()
+        return app_id[0].strip() if proc.returncode == 0 and app_id else None
+    except Exception:
+        return None
+
+
+def _open_app(target: str, app_args: list[str], workspace_dir: str) -> str:
+    clean = str(target or "").strip()
+    if not clean:
+        return "Error: target is required."
+    if any(ch in clean for ch in ("\x00", "\r", "\n")):
+        return "Error: target contains invalid control characters."
+    safe_args = [a for a in app_args[:20] if not any(ch in a for ch in ("\x00", "\r", "\n"))]
+
+    system = platform.system()
+    cwd = workspace_dir if os.path.isdir(workspace_dir) else str(Path.home())
+
+    # 1. Safe URI schemes (web URLs, Windows ms-settings:, etc.)
+    if _SAFE_URI_RE.match(clean):
+        if system == "Windows" and hasattr(os, "startfile"):
+            os.startfile(clean)  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(clean)
+        return f"Opened: {clean}"
+
+    # Reject unsafe URI schemes like javascript: or file:
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]{1,}:", clean) and not (len(clean) >= 2 and clean[1] == ":"):
+        return f"Error: Unsupported URI scheme in '{clean}'. Use http://, https://, an app name, or a file/folder path."
+
+    key = clean.lower()
+    alias_map = _WINDOWS_APP_ALIASES if system == "Windows" else _POSIX_APP_ALIASES
+    looks_like_path = (
+        any(sep in clean for sep in ("/", "\\"))
+        or clean.startswith(("~", "."))
+        or (len(clean) >= 2 and clean[1] == ":")
+    )
+
+    # 2. Direct existing file, folder, or executable path (don't let bare workspace entries shadow known app aliases)
+    if looks_like_path or key not in alias_map:
+        candidate_path = Path(clean).expanduser()
+        if not candidate_path.is_absolute():
+            ws_candidate = Path(workspace_dir).expanduser() / candidate_path
+            if ws_candidate.exists():
+                candidate_path = ws_candidate
+        if candidate_path.exists():
+            resolved = candidate_path.resolve()
+            if system == "Windows" and hasattr(os, "startfile"):
+                if safe_args and resolved.suffix.lower() in (".exe", ".com"):
+                    _spawn_detached([str(resolved), *safe_args], cwd=cwd)
+                else:
+                    os.startfile(str(resolved))  # type: ignore[attr-defined]
+            else:
+                if resolved.is_file() and os.access(resolved, os.X_OK) and resolved.suffix.lower() not in (".txt", ".md", ".pdf", ".png", ".jpg"):
+                    _spawn_detached([str(resolved), *safe_args], cwd=cwd)
+                else:
+                    opener = shutil.which("open") if system == "Darwin" else shutil.which("xdg-open")
+                    if not opener:
+                        return f"Error: No system opener found (xdg-open/open) for '{resolved}'."
+                    _spawn_detached([opener, str(resolved)], cwd=cwd)
+            return f"Opened: {resolved}"
+
+    if system == "Windows" and hasattr(os, "startfile"):
+        candidates = _WINDOWS_APP_ALIASES.get(key, [clean])
+        for cand in candidates:
+            if _SAFE_URI_RE.match(cand):
+                try:
+                    os.startfile(cand)  # type: ignore[attr-defined]
+                    return f"Launched: {clean} ({cand})"
+                except OSError:
+                    continue
+            found = shutil.which(cand) or _win_find_app_path_registry(cand)
+            if found:
+                if safe_args and Path(found).suffix.lower() in (".exe", ".com"):
+                    _spawn_detached([found, *safe_args], cwd=cwd)
+                else:
+                    os.startfile(found)  # type: ignore[attr-defined]
+                return f"Launched: {clean} ({found})"
+
+        lnk, _matches = _win_find_start_menu_shortcuts(clean)
+        if lnk:
+            os.startfile(str(lnk))  # type: ignore[attr-defined]
+            return f"Launched: {lnk.stem} ({lnk})"
+
+        app_id = _win_find_uwp_app_id(clean)
+        if app_id:
+            os.startfile(f"shell:AppsFolder\\{app_id}")  # type: ignore[attr-defined]
+            return f"Launched Store app: {clean} ({app_id})"
+
+        return (
+            f"Error: Could not find application '{clean}' on Windows. "
+            "Try the exact Start Menu name or full .exe path."
+        )
+
+    # Linux / macOS
+    if system == "Darwin":
+        if safe_args:
+            _spawn_detached(["open", "-a", clean, *safe_args], cwd=cwd)
+        else:
+            _spawn_detached(["open", "-a", clean], cwd=cwd)
+        return f"Launched: {clean}"
+
+    candidates = _POSIX_APP_ALIASES.get(key, [clean])
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            if cand == "xdg-open" and not safe_args:
+                _spawn_detached([found, cwd], cwd=cwd)
+            else:
+                _spawn_detached([found, *safe_args], cwd=cwd)
+            return f"Launched: {clean} ({found})"
+
+    gtk_launch = shutil.which("gtk-launch")
+    if gtk_launch:
+        for base in (Path("/usr/share/applications"), Path.home() / ".local" / "share" / "applications"):
+            if not base.is_dir():
+                continue
+            for desktop in base.glob("*.desktop"):
+                if key in desktop.stem.lower():
+                    _spawn_detached([gtk_launch, desktop.stem], cwd=cwd)
+                    return f"Launched: {desktop.stem}"
+
+    return f"Error: Could not find application '{clean}' on {system}. Try passing the exact executable name or path."
+
+
 def execute_tool(
     name: str,
     args: dict[str, Any],
@@ -294,6 +606,11 @@ def execute_tool(
 ) -> str:
     """Execute a tool and return a concise string result."""
     try:
+        if name == "open_app":
+            raw_args = args.get("args")
+            app_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+            return _open_app(str(args.get("target") or ""), app_args, workspace_dir)
+
         if name == "list_tasks":
             if db is None:
                 return "Error: Task database is unavailable."
