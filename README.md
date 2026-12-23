@@ -3,9 +3,9 @@
 An ultra-lightweight (~25 MB RAM, zero external Python dependencies) AI assistant for **Linux & Windows Desktop** that supports:
 - **Offline Local LLMs** via **Ollama** or **LM Studio / llama.cpp** (ideal for 12 GB RAM PCs)
 - **Cloud API Keys**: **OpenAI**, **Anthropic (Claude)**, **Google Gemini** (with full `thoughtSignature` tool-calling support), **OpenRouter**, or any **Custom OpenAI-Compatible** endpoint
-- **Chat + Real Desktop Work**: Launches desktop software, files, folders, and websites non-blockingly (`open_app` — supports Windows aliases, Registry App Paths, Start Menu `.lnk` shortcuts, Store/UWP apps, plus Linux `PATH`/`.desktop`), reads/writes files, lists/searches directories, checks system specs (Linux `/proc/meminfo` & Windows `GlobalMemoryStatusEx`), and runs shell commands (`bash` on Linux/macOS, PowerShell on Windows) — with **Ask Before Running (Safe)** approval prompts or **Auto-Run** mode.
+- **Chat + Real Desktop Work**: Launches desktop software, files, folders, and websites non-blockingly (`open_app` — supports Windows aliases, Registry App Paths, Start Menu `.lnk` shortcuts, Store/UWP apps, plus Linux `PATH`/`.desktop`), reads/writes files inside allowed directories, lists/searches directories, checks system specs (Linux `/proc/meminfo` & Windows `GlobalMemoryStatusEx`), and runs shell commands (`bash` on Linux/macOS, PowerShell on Windows) — with **mandatory approval on every shell command** (`safe` / `restricted` / `privileged` risk badges) and **Ask** or **Auto-Run** mode for non-shell tools.
 - **Persistent Tasks & Configurable Tool Steps**: SQLite-backed `tasks` table (`manage_task` / `list_tasks` tools) survives app restarts and chat deletion, tracking status, plan, completed/pending steps, errors, retries, and required approvals. View/filter/clear tasks from the top-bar **Tasks** panel, and adjust **Max Tool Steps per Turn (1–50)** in **Settings → Advanced**.
-- **Polished Web UI & Dedicated `/settings` Page**: Clear Chat / Clear All dialogs, chat search, full-page `/settings` for API keys, providers, TTS, STT, advanced options & **Logs Viewer** (`/settings#logs` with level/source/search filters, auto-refresh, copy/download `.log`, clear & automatic secret redaction), copy buttons for replies & code blocks, Stop button, gzip/ETag caching, and responsive light/dark design.
+- **Polished Web UI, Auth & Dedicated `/settings` Page**: Password-protected `/login` (first-run setup or sign-in), Clear Chat / Clear All dialogs, chat search, full-page `/settings` for API keys (replace-only masked storage + re-auth), providers, TTS, STT, advanced options, **Security** (`/settings#security`), **Password & Session** (`/settings#account`) & **Logs Viewer** (`/settings#logs` with level/source/search filters, auto-refresh, copy/download `.log`, clear & automatic secret redaction), copy buttons for replies & code blocks, Stop button, gzip/ETag caching, and responsive light/dark design.
 
 ## Quick Start
 
@@ -25,13 +25,38 @@ cd localdesk-ai
 python localdesk.py --open
 ```
 
-## Recommended Offline Models for a 12 GB RAM PC
+## Security & Authentication
 
-Install [Ollama](https://ollama.com):
-- **Fastest & Lightest (~2.0 GB RAM)**: `ollama pull qwen2.5:3b` or `ollama pull llama3.2:3b`
-- **Best for Coding & Doing Work (~4.7 GB RAM)**: `ollama pull qwen2.5-coder:7b`
+- **Auth required on `/api/*` (independent of `Origin`)**: Only `/login`, `/style.css`, `/api/health` (minimal `{"status":"ok"}`), and `/api/auth/*` bootstrap routes are unauthenticated. Full host/RAM specs require authentication via `GET /api/system`.
+  - **Browser login**: On first launch, visit `/login` to create an admin password (min 8 chars, stored in `auth.json` as salted PBKDF2-HMAC-SHA256 with `0600` permissions).
+  - **Headless setup**: Run `python3 localdesk.py --setup-password` to prompt securely via `getpass` before starting.
+  - **API token**: Set `LOCALDESK_API_TOKEN` in the environment and send `Authorization: Bearer <token>`.
+- **Remote access (`--allow-remote`)**: LocalDesk refuses to bind to any non-loopback `--host` (e.g. `0.0.0.0`) unless authentication is configured **and** `--allow-remote` is passed. Always put remote instances behind a **TLS reverse proxy** (Caddy/nginx) and configure `trusted_hosts` and `trusted_origins` in **Settings → Security**. Unexpected `Host` headers and mismatched `Origin` headers are rejected with `403`.
+- **Replace-only API keys & re-authentication**: `/api/config/reveal` has been removed and there is no **Show** reveal button for saved keys. Keys in `~/.local/share/localdesk-ai/config.json` (`0600` on Linux/macOS) are masked only — paste a new key to replace or click **Remove**. Replacing/clearing keys or modifying security settings requires `current_password` re-authentication (skipped only when signed in with `LOCALDESK_API_TOKEN`).
+- **Allowed-path policy & symlink safety**: File tools (`list_dir`, `read_file`, `write_file`, `search_files`, `read_screen` image target, and local `open_app` paths) default strictly to `workspace_dir`. Add extra roots under **Settings → Security → Allowed Directories**. Traversal (`..`), symlinks escaping allowed roots (plus POSIX `O_NOFOLLOW`), and sensitive files (`config.json`, `auth.json`, `localdesk.log*`, `history.db*`, `.ssh`, `.gnupg`, `.aws`, `.env`, `/etc/shadow`, `/etc/sudoers`, Windows `SAM`/`SYSTEM`) are blocked.
+- **Mandatory shell approval & risk tiers**: Every `run_shell` call requires explicit approval in the UI — even when execution mode is `auto`. Approval cards display a color-coded risk badge and reason:
+  - **`safe`**: strictly read-only inspection without pipes to shells, redirection, or command substitution.
+  - **`restricted`**: file mutations, scripts (`python`/`node`/PowerShell), git pushes/resets, or downloads.
+  - **`privileged`**: `sudo`/elevation, destructive wipes, package installs, firewall/registry edits, or piped remote scripts — **blocked unless explicitly enabled** in **Settings → Security → Allow Privileged Shell Commands**.
+  - Secret env vars (`LOCALDESK_API_TOKEN`, `*_API_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `OPENAI_*`, `ANTHROPIC_*`, `GEMINI_*`, `GOOGLE_API_KEY`) are scrubbed from shell subprocesses.
+- **Restricted service account**:
+  - **Linux**: Use the hardened [`deploy/localdesk-ai.service`](deploy/localdesk-ai.service) systemd template running as non-root user `localdesk` (`NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `MemoryMax=512M`, `CPUQuota=100%`, `ReadWritePaths=/var/lib/localdesk-ai`, `EnvironmentFile=-/etc/localdesk-ai.env`).
+  - **Windows**: Run LocalDesk AI under a **standard (non-Administrator) Windows account** rather than an elevated prompt, with `%LOCALAPPDATA%\localdesk-ai` accessible only to that account.
 
-Open **Settings & API Keys** to switch providers, paste API keys (saved locally in `~/.local/share/localdesk-ai/config.json` with `0600` permissions on Linux/macOS), click **Show** to inspect a saved key, or click **Test Connection**.
+## 12 GB RAM / Intel i3 Optimization Guide
+
+- **Recommended offline Ollama models**:
+  - **Fastest & Lightest (~2.0 GB RAM)**: `ollama pull qwen2.5:3b` or `ollama pull llama3.2:3b`
+  - **Best for Coding & Tool Work (~4.7 GB RAM)**: `ollama pull qwen2.5-coder:7b`
+  - Tune CPU threads for dual/quad-core Intel i3 CPUs with `OLLAMA_NUM_THREADS=4` (or `2` on 2-core chips) to avoid thrashing UI responsiveness.
+- **Offline Whisper STT**: Use `tiny.en` (~75 MB) or `base.en` (~145 MB) with CPU `int8` quantization (`--compute-type int8`).
+- **Built-in server defaults** (adjustable in **Settings → Security → Concurrency & Rate Limits**):
+  - `max_workers=12`, `max_queue_size=24` (returns `503` + `Retry-After` when saturated instead of exhausting RAM)
+  - `max_chat_global=2`, `max_active_per_client=4`, `max_heavy_media_global=1` (serializes CPU-heavy OCR/STT/TTS jobs)
+  - Rate limits: `rate_limit_rpm=120`, `auth_rate_limit_rpm=10`, `chat_rate_limit_rpm=20` (returns `429` + `Retry-After`)
+  - SQLite tuned with `WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `cache_size=-8000` (~8 MB cap); in-memory sessions (stored as SHA-256 digests) are capped at 64; `read_file` streams up to 2 MB / 12,000 chars and `run_shell` caps output at 6,000 chars.
+
+Open **Settings & API Keys** to switch providers, paste masked API keys, or click **Test Connection**.
 
 ## Voice / Text-to-Speech (TTS) Setup
 

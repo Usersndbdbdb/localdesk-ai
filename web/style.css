@@ -1872,3 +1872,245 @@ dialog::backdrop {
   }
 }
 
+/* Login & Admin Password Setup (/login) */
+.auth-body {
+  height: auto;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.auth-main {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+}
+
+.auth-card {
+  width: min(440px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.auth-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 0.98rem;
+}
+
+.auth-heading {
+  margin: 0;
+  font-size: 1.32rem;
+  line-height: 1.25;
+}
+
+.auth-subtitle {
+  margin-top: -6px;
+  font-size: 0.88rem;
+}
+
+.auth-alert,
+.inline-alert {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.auth-alert[hidden],
+.inline-alert[hidden],
+.auth-form[hidden],
+.auth-loading[hidden],
+.auth-retry-wrap[hidden] {
+  display: none;
+}
+
+.auth-loading {
+  font-size: 0.88rem;
+  color: var(--muted);
+  padding: 6px 0;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.password-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.password-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.auth-submit-btn {
+  width: 100%;
+  padding: 10px 14px;
+  font-size: 0.94rem;
+}
+
+.auth-retry-wrap {
+  display: flex;
+  justify-content: flex-start;
+}
+
+/* Security & Account sections in /settings */
+.form-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.hint-inline {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: 0.77rem;
+}
+
+.reauth-card {
+  border-color: var(--accent);
+}
+
+.checkbox-warn label {
+  font-weight: 600;
+}
+
+.warn-hint {
+  color: var(--warn);
+}
+
+.account-section {
+  margin-top: 18px;
+}
+
+@media (max-width: 768px) {
+  .form-grid-3 {
+    grid-template-columns: 1fr;
+  }
+  .auth-card {
+    padding: 22px 18px;
+  }
+}
+
+/* Risk-tier badges on shell approval cards (WCAG AA+ in light & dark modes) */
+.tool-card.approval-safe {
+  border-color: #15803d;
+}
+
+.tool-card.approval-restricted {
+  border-color: #b45309;
+}
+
+.tool-card.approval-privileged {
+  border-color: #b91c1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  .tool-card.approval-safe {
+    border-color: #4ade80;
+  }
+  .tool-card.approval-restricted {
+    border-color: #f59e0b;
+  }
+  .tool-card.approval-privileged {
+    border-color: #f87171;
+  }
+}
+
+.risk-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.risk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.risk-badge.risk-safe {
+  color: #14532d;
+  background: #dcfce7;
+  border-color: #15803d;
+}
+
+.risk-badge.risk-restricted {
+  color: #78350f;
+  background: #fef3c7;
+  border-color: #b45309;
+}
+
+.risk-badge.risk-privileged {
+  color: #7f1d1d;
+  background: #fee2e2;
+  border-color: #b91c1c;
+}
+
+.risk-badge.risk-normal {
+  color: #1e3a8a;
+  background: #dbeafe;
+  border-color: #1d4ed8;
+}
+
+@media (prefers-color-scheme: dark) {
+  .risk-badge.risk-safe {
+    color: #86efac;
+    background: #0f2e1d;
+    border-color: #4ade80;
+  }
+  .risk-badge.risk-restricted {
+    color: #fde68a;
+    background: #332408;
+    border-color: #f59e0b;
+  }
+  .risk-badge.risk-privileged {
+    color: #fca5a5;
+    background: #3a1216;
+    border-color: #f87171;
+  }
+  .risk-badge.risk-normal {
+    color: #93c5fd;
+    background: #172554;
+    border-color: #60a5fa;
+  }
+}
+
+.risk-reason {
+  font-size: 0.8rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+@media (forced-colors: active) {
+  .risk-badge {
+    outline: 1px solid CanvasText;
+  }
+}

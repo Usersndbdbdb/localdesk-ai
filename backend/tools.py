@@ -3,17 +3,46 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import re
+import shlex
 import shutil
+import signal
+import stat
 import subprocess
+import tempfile
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
 
 READ_ONLY_TOOLS = {"system_info", "list_dir", "read_file", "search_files", "list_tasks", "manage_task"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache"}
+READ_FILE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap
+READ_FILE_MAX_CHARS = 12_000
+SEARCH_MAX_CHARS = 6_000
+SEARCH_MAX_MATCHES = 50
+SEARCH_MAX_FILE_BYTES = 512_000
+RUN_SHELL_MAX_CHARS = 6_000
+RUN_SHELL_MAX_CAPTURE_BYTES = 256 * 1024
+_MAX_SYMLINK_HOPS = 40
+
+_SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws"}
+_SENSITIVE_LOCALDESK_FILENAMES = {
+    "auth.json",
+    "localdesk.log",
+    "localdesk.log.1",
+    "history.db",
+    "history.db-wal",
+    "history.db-shm",
+    "history.db-journal",
+}
+_WIN_SENSITIVE_RE = re.compile(
+    r"/windows/(?:system32/config|repair)/(?:sam|system|security)(?:$|\.|/)",
+    re.IGNORECASE,
+)
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -252,14 +281,699 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def _resolve_path(raw_path: str | None, workspace_dir: str) -> Path:
-    base = Path(workspace_dir).expanduser().resolve()
-    if not raw_path or raw_path.strip() == "":
-        return base
-    p = Path(raw_path).expanduser()
-    if not p.is_absolute():
-        p = base / p
-    return p.resolve()
+def get_allowed_roots(workspace_dir: str, allowed_dirs: list[str] | None = None) -> list[Path]:
+    """Return canonical allowed root directories (workspace_dir plus valid allowed_dirs)."""
+    ws_raw = Path(workspace_dir or ".").expanduser()
+    ws_root = Path(os.path.realpath(str(ws_raw)))
+    roots: list[Path] = [ws_root]
+    seen: set[str] = {str(ws_root)}
+
+    if allowed_dirs:
+        for entry in allowed_dirs:
+            if not isinstance(entry, str):
+                continue
+            cleaned = entry.strip()
+            if not cleaned or "\x00" in cleaned:
+                continue
+            try:
+                cand = Path(cleaned).expanduser()
+                if not cand.is_absolute():
+                    cand = ws_root / cand
+                cand_real = Path(os.path.realpath(str(cand)))
+                if cand_real.is_dir() and str(cand_real) not in seen:
+                    seen.add(str(cand_real))
+                    roots.append(cand_real)
+            except OSError:
+                continue
+    return roots
+
+
+def _raw_allowed_root_pairs(workspace_dir: str, allowed_dirs: list[str] | None = None) -> list[tuple[Path, Path]]:
+    """Map lexical abspath roots and realpath roots so OS ancestor symlinks (e.g. /var -> /private/var) work."""
+    pairs: list[tuple[Path, Path]] = []
+    seen: set[tuple[str, str]] = set()
+    ws_exp = Path(os.path.abspath(os.path.expanduser(workspace_dir or ".")))
+    ws_real = Path(os.path.realpath(str(ws_exp)))
+    for raw, real in ((ws_exp, ws_real), (ws_real, ws_real)):
+        key = (str(raw), str(real))
+        if key not in seen:
+            seen.add(key)
+            pairs.append((raw, real))
+
+    if allowed_dirs:
+        for entry in allowed_dirs:
+            if not isinstance(entry, str):
+                continue
+            cleaned = entry.strip()
+            if not cleaned or "\x00" in cleaned:
+                continue
+            try:
+                exp = Path(cleaned).expanduser()
+                abs_p = Path(os.path.abspath(str(exp if exp.is_absolute() else (ws_real / exp))))
+                real_p = Path(os.path.realpath(str(abs_p)))
+                if not real_p.is_dir():
+                    continue
+                for raw, real in ((abs_p, real_p), (real_p, real_p)):
+                    key = (str(raw), str(real))
+                    if key not in seen:
+                        seen.add(key)
+                        pairs.append((raw, real))
+            except OSError:
+                continue
+    # Match longest prefix first
+    pairs.sort(key=lambda item: len(str(item[0])), reverse=True)
+    return pairs
+
+
+def _is_within_roots(target: Path, allowed_roots: list[Path]) -> bool:
+    for root in allowed_roots:
+        try:
+            if target.is_relative_to(root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_sensitive_path(target: Path) -> bool:
+    """Return True if target points to a sensitive LocalDesk, credential, or OS secret path."""
+    norm_lower = str(target).replace("\\", "/").lower()
+    name_lower = target.name.lower()
+    parts_lower = {p.lower() for p in target.parts}
+
+    # Sensitive directories (.ssh, .gnupg, .aws)
+    if parts_lower & _SENSITIVE_DIRS:
+        return True
+
+    # .env and .env.* files
+    if name_lower == ".env" or name_lower.startswith(".env."):
+        return True
+
+    # LocalDesk sensitive filenames anywhere
+    if name_lower in _SENSITIVE_LOCALDESK_FILENAMES:
+        return True
+
+    # LocalDesk config.json and exact configured data files
+    try:
+        from backend.config import get_config_path, get_data_dir, get_db_path
+
+        data_dir = Path(os.path.realpath(str(get_data_dir())))
+        cfg_real = Path(os.path.realpath(str(get_config_path())))
+        db_real = Path(os.path.realpath(str(get_db_path())))
+        target_real = Path(os.path.realpath(str(target)))
+        if target_real == cfg_real:
+            return True
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            if str(target_real) == f"{db_real}{suffix}":
+                return True
+        for log_name in ("localdesk.log", "localdesk.log.1", "auth.json", "config.json"):
+            if target_real == data_dir / log_name:
+                return True
+    except Exception:
+        pass
+
+    if name_lower == "config.json" and ("localdesk-ai" in norm_lower or "localdesk" in target.parent.name.lower()):
+        return True
+
+    # POSIX shadow / sudoers
+    if norm_lower in ("/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers"):
+        return True
+    if norm_lower in ("/private/etc/shadow", "/private/etc/sudoers"):
+        return True
+    if norm_lower.startswith("/etc/sudoers.d/") or norm_lower.startswith("/private/etc/sudoers.d/"):
+        return True
+
+    # Windows SAM / SYSTEM / SECURITY registry hives
+    if _WIN_SENSITIVE_RE.search(norm_lower):
+        return True
+
+    return False
+
+
+def _walk_and_validate_symlinks(
+    start_root: Path,
+    rel_parts: list[str],
+    allowed_roots: list[Path],
+    max_hops: int = _MAX_SYMLINK_HOPS,
+) -> Path:
+    """Resolve path components starting at start_root, rejecting symlink escapes and loops."""
+    current = start_root
+    pending = list(rel_parts)
+    hops = 0
+
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        nxt = current / part
+        try:
+            is_link = os.path.islink(nxt)
+        except OSError as exc:
+            raise PermissionError(f"Access denied: cannot inspect path ({exc}).") from exc
+
+        if is_link:
+            hops += 1
+            if hops > max_hops:
+                raise PermissionError("Access denied: symlink loop detected.")
+            try:
+                link_raw = os.readlink(nxt)
+            except OSError as exc:
+                raise PermissionError(f"Access denied: cannot read symlink ({exc}).") from exc
+            if "\x00" in link_raw:
+                raise PermissionError("Access denied: symlink target contains NUL byte.")
+            try:
+                link_resolved = Path(os.path.realpath(str(nxt)))
+            except (RuntimeError, OSError) as exc:
+                raise PermissionError(f"Access denied: invalid symlink or loop ({exc}).") from exc
+            if not _is_within_roots(link_resolved, allowed_roots):
+                raise PermissionError("Access denied: symlink target escapes allowed directories.")
+            link_path = Path(link_raw)
+            if link_path.is_absolute():
+                current = Path(link_path.anchor) if link_path.anchor else Path("/")
+                new_parts = list(link_path.parts[1:] if link_path.anchor else link_path.parts)
+            else:
+                new_parts = list(link_path.parts)
+            pending = new_parts + pending
+            continue
+
+        current = nxt
+
+    return current
+
+
+def resolve_allowed_path(
+    raw_path: str | None,
+    workspace_dir: str,
+    allowed_dirs: list[str] | None = None,
+    must_exist: bool = False,
+) -> Path:
+    """Validate and canonically resolve a path within allowed_roots, blocking traversal, escaping symlinks, loops, and sensitive paths."""
+    allowed_roots = get_allowed_roots(workspace_dir, allowed_dirs)
+    ws_root = allowed_roots[0]
+
+    if raw_path is None or str(raw_path).strip() == "":
+        if _is_sensitive_path(ws_root):
+            raise PermissionError("Access denied: workspace points to a sensitive path.")
+        if must_exist and not ws_root.exists():
+            raise FileNotFoundError(f"Path does not exist: {ws_root}")
+        return ws_root
+
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise PermissionError("Invalid path: contains NUL byte.")
+
+    try:
+        expanded = Path(raw_str).expanduser()
+        if not expanded.is_absolute():
+            logical_candidate = ws_root / expanded
+            current = _walk_and_validate_symlinks(ws_root, list(expanded.parts), allowed_roots)
+        else:
+            logical_candidate = expanded
+            matched_pair: tuple[Path, Path] | None = None
+            for raw_base, real_base in _raw_allowed_root_pairs(workspace_dir, allowed_dirs):
+                try:
+                    if expanded.is_relative_to(raw_base):
+                        matched_pair = (raw_base, real_base)
+                        break
+                except ValueError:
+                    continue
+            if matched_pair is not None:
+                raw_base, real_base = matched_pair
+                rel = expanded.relative_to(raw_base)
+                current = _walk_and_validate_symlinks(real_base, list(rel.parts), allowed_roots)
+            else:
+                anchor = Path(expanded.anchor) if expanded.anchor else Path("/")
+                rem = list(expanded.parts[1:] if expanded.anchor else expanded.parts)
+                current = _walk_and_validate_symlinks(anchor, rem, allowed_roots)
+
+        # Final canonical resolution via both realpath and Path.resolve(strict=False)
+        target = Path(os.path.realpath(str(current))).resolve(strict=False)
+    except PermissionError:
+        raise
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise PermissionError(f"Access denied: invalid path or symlink loop ({exc}).") from exc
+
+    if not _is_within_roots(target, allowed_roots):
+        raise PermissionError(f"Access denied: '{raw_str.strip()}' is outside allowed directories.")
+
+    if _is_sensitive_path(target) or _is_sensitive_path(logical_candidate):
+        raise PermissionError(f"Access denied: '{target.name}' is a protected sensitive path.")
+
+    if must_exist and not target.exists():
+        raise FileNotFoundError(f"Path does not exist: {target}")
+
+    return target
+
+
+def _resolve_path(raw_path: str | None, workspace_dir: str, allowed_dirs: list[str] | None = None) -> Path:
+    return resolve_allowed_path(raw_path, workspace_dir, allowed_dirs=allowed_dirs)
+
+
+_PRIVILEGED_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(sudo|su|doas|pkexec|runas|gsudo)\b", re.IGNORECASE), "uses privilege escalation"),
+    (
+        re.compile(r"\b(chmod|chown)\b[^\n;|&]*\s(-[a-zA-Z]*[rR]|--recursive)\b", re.IGNORECASE),
+        "recursively modifies permissions or ownership",
+    ),
+    (
+        re.compile(
+            r"\b(chmod|chown)\b[^\n;|&]*\s(/etc|/usr|/bin|/sbin|/lib|/lib64|/boot|/dev|/proc|/sys|/root|/var|/opt|/System|/Library|C:\\Windows|/(?:\s|$))",
+            re.IGNORECASE,
+        ),
+        "modifies permissions or ownership on system paths",
+    ),
+    (
+        re.compile(
+            r"\brm\b[^\n;|&]*(?:\s+-[a-zA-Z]*r[a-zA-Z]*|\s+--recursive)[^\n;|&]*\s+(?:/|/\*|~|\$HOME|\*|\.|[A-Za-z]:\\|/(?:etc|usr|bin|sbin|boot|lib|lib64|var|opt|root|home|System|Library)(?:/\S*)?)(?:\s|$)",
+            re.IGNORECASE,
+        ),
+        "destructive recursive delete",
+    ),
+    (
+        re.compile(
+            r"\bRemove-Item\b(?=[^\n;|&]*-Recurse\b)[^\n;|&]*\s+(?:[A-Za-z]:\\|/|~|\$env:USERPROFILE|\*|\.)(?:\s|$)",
+            re.IGNORECASE,
+        ),
+        "destructive recursive delete",
+    ),
+    (
+        re.compile(r"\b(rmdir|rd)\b[^\n;|&]*(?:/s|/q)[^\n;|&]*\s+[A-Za-z]:\\(?:\s|$)", re.IGNORECASE),
+        "destructive recursive directory wipe",
+    ),
+    (
+        re.compile(
+            r"\b(mkfs(?:\.\w+)?|mke2fs|wipefs|shred|fdisk|sfdisk|parted|gdisk|diskpart|format-volume|clear-disk|initialize-disk|bcdedit)\b",
+            re.IGNORECASE,
+        ),
+        "disk, partition, or boot modification",
+    ),
+    (re.compile(r"\bdd\b[^\n;|&]*\bif=", re.IGNORECASE), "raw disk/block write via dd"),
+    (re.compile(r"\bformat\s+[a-zA-Z]:", re.IGNORECASE), "formats a disk volume"),
+    (
+        re.compile(r"\breg(?:\.exe)?\s+(add|delete|import|restore|unload)\b", re.IGNORECASE),
+        "modifies Windows registry",
+    ),
+    (
+        re.compile(r"\b(set-itemproperty|new-itemproperty|remove-itemproperty)\b[^\n;|&]*(hklm:|hkcu:|registry::)", re.IGNORECASE),
+        "modifies Windows registry",
+    ),
+    (
+        re.compile(r"\bnet(?:\.exe)?\s+(user|localgroup|group|share|stop|start)\b", re.IGNORECASE),
+        "modifies accounts, groups, shares, or services",
+    ),
+    (re.compile(r"\b(icacls|takeown)(?:\.exe)?\b", re.IGNORECASE), "modifies Windows ACLs or file ownership"),
+    (re.compile(r"\bset-executionpolicy\b", re.IGNORECASE), "changes PowerShell execution policy"),
+    (
+        re.compile(r"\b(systemctl|service)\s+(stop|disable|mask|restart|reload|enable|start)\b", re.IGNORECASE),
+        "controls system services",
+    ),
+    (
+        re.compile(r"\bsc(?:\.exe)?\s+(stop|delete|config|create|start)\b", re.IGNORECASE),
+        "controls Windows services",
+    ),
+    (re.compile(r"\b(stop-service|disable-service|set-service)\b", re.IGNORECASE), "controls Windows services"),
+    (
+        re.compile(
+            r"\b(apt|apt-get|yum|dnf|pacman|zypper|apk|brew|winget|choco|scoop)\s+(install|remove|purge|uninstall|upgrade|dist-upgrade|autoremove|update)\b",
+            re.IGNORECASE,
+        ),
+        "installs, removes, or upgrades system packages",
+    ),
+    (re.compile(r"\bpacman\b[^\n;|&]*\s-[SRU]", re.IGNORECASE), "modifies packages via pacman"),
+    (
+        re.compile(r"\b(pip|pip3|python3?\s+-m\s+pip)\s+(install|uninstall)\b", re.IGNORECASE),
+        "installs or uninstalls Python packages",
+    ),
+    (re.compile(r"\bnpm\s+(install|i|uninstall)\b[^\n;|&]*(-g|--global)\b", re.IGNORECASE), "modifies global npm packages"),
+    (
+        re.compile(
+            r"\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|fish|python|python3|perl|ruby|node|powershell|pwsh|cmd|iex|invoke-expression)\b",
+            re.IGNORECASE,
+        ),
+        "downloads and pipes remote code into a shell or interpreter",
+    ),
+    (re.compile(r"\b(invoke-expression|iex)\b", re.IGNORECASE), "dynamic code execution via Invoke-Expression/iex"),
+    (
+        re.compile(r"\b(powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(enc|encodedcommand)\b", re.IGNORECASE),
+        "encoded PowerShell execution",
+    ),
+    (re.compile(r"\b(ssh|scp|sftp)\b", re.IGNORECASE), "remote shell or file transfer"),
+    (
+        re.compile(r"\b(nc|ncat|netcat|socat)\b[^\n]*(-e|-c|exec:|/bin/(?:ba)?sh|cmd\.exe|powershell)", re.IGNORECASE),
+        "reverse-shell or remote-exec network pattern",
+    ),
+    (re.compile(r"/dev/(?:tcp|udp)/", re.IGNORECASE), "shell network socket redirection"),
+    (re.compile(r"\bmkfifo\b[^\n]*\b(nc|ncat|netcat|sh|bash)\b", re.IGNORECASE), "reverse-shell FIFO pattern"),
+    (
+        re.compile(r"\b(shutdown|reboot|poweroff|halt|init\s+[06]|restart-computer|stop-computer)\b", re.IGNORECASE),
+        "shuts down or reboots the host",
+    ),
+]
+
+_SAFE_COMMANDS = {
+    "ls",
+    "dir",
+    "pwd",
+    "whoami",
+    "id",
+    "hostname",
+    "date",
+    "uptime",
+    "uname",
+    "arch",
+    "df",
+    "du",
+    "free",
+    "ps",
+    "nproc",
+    "lscpu",
+    "lsblk",
+    "sw_vers",
+    "systeminfo",
+    "ver",
+    "ipconfig",
+    "ifconfig",
+    "echo",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "get-location",
+    "get-date",
+    "get-process",
+    "get-computerinfo",
+    "get-uptime",
+    "get-volume",
+    "get-psdrive",
+}
+_SAFE_GIT_SUBCOMMANDS = {"status", "log", "diff"}
+_UNSAFE_GIT_FLAGS = ("--output", "--ext-diff", "--exec", "--open-files-in-pager", "--paginate", "--textconv")
+
+
+def _split_shell_segments(command: str) -> list[str] | None:
+    """Split a command on ;, &&, ||, &, and | outside quotes. Returns None on unbalanced quotes or trailing &."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if ch == ";":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 1
+                continue
+            if ch == "&":
+                if i + 1 < n and command[i + 1] == "&":
+                    seg = "".join(buf).strip()
+                    if not seg:
+                        return None
+                    segments.append(seg)
+                    buf = []
+                    i += 2
+                    continue
+                # Single '&' backgrounds or chains — require non-empty rhs and flag below
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                i += 1
+                if not command[i:].strip():
+                    return None
+                continue
+            if ch == "|":
+                step = 2 if (i + 1 < n and command[i + 1] == "|") else 1
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                i += step
+                if not command[i:].strip():
+                    return None
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _is_safe_segment(segment: str) -> tuple[bool, str]:
+    """Return (is_safe, reason) for one command segment with no redirection or substitution."""
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return False, "Unbalanced quotes or complex shell syntax."
+    if not tokens:
+        return False, "Empty command segment."
+
+    # Reject inline env assignments (e.g. FOO=bar ls)
+    if "=" in tokens[0] and not tokens[0].startswith(("http://", "https://")):
+        return False, f"Sets environment variables ({tokens[0]})."
+
+    raw_cmd = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    cmd = raw_cmd[:-4] if raw_cmd.endswith(".exe") else raw_cmd
+    args = tokens[1:]
+
+    # Block environment dumping via PowerShell providers (e.g. dir env:)
+    if any(a.lower().startswith("env:") for a in args):
+        return False, "Accesses environment variables via Env:."
+
+    if cmd == "git":
+        if not args or args[0].lower() not in _SAFE_GIT_SUBCOMMANDS:
+            sub = args[0] if args else "(none)"
+            return False, f"Runs git subcommand '{sub}'."
+        for arg in args[1:]:
+            if arg.lower().startswith(_UNSAFE_GIT_FLAGS):
+                return False, f"Uses git flag '{arg}'."
+        return True, "Read-only git inspection."
+
+    if cmd in _SAFE_COMMANDS:
+        return True, f"Read-only command ({cmd})."
+
+    return False, f"Command '{cmd}' is not on the read-only safe list."
+
+
+def classify_shell_command(command: str) -> dict[str, Any]:
+    """Classify a shell command into 'safe', 'restricted', or 'privileged' with a concise reason."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return {"tier": "restricted", "reason": "Empty command."}
+    if "\x00" in cmd:
+        return {"tier": "privileged", "reason": "Contains NUL byte control character."}
+
+    for pat, reason in _PRIVILEGED_PATTERNS:
+        if pat.search(cmd):
+            return {"tier": "privileged", "reason": f"Privileged command: {reason}."}
+
+    # Safe commands must never contain newlines, redirection, or command/process substitution.
+    if "\n" in cmd or "\r" in cmd:
+        return {"tier": "restricted", "reason": "Multi-line shell script."}
+    if ">" in cmd:
+        return {"tier": "restricted", "reason": "Uses output redirection (>)."}
+    if "$(" in cmd or "`" in cmd or "<(" in cmd or ">(" in cmd:
+        return {"tier": "restricted", "reason": "Uses command or process substitution."}
+
+    segments = _split_shell_segments(cmd)
+    if not segments:
+        return {"tier": "restricted", "reason": "Complex shell chaining or unbalanced quotes."}
+
+    for seg in segments:
+        ok, reason = _is_safe_segment(seg)
+        if not ok:
+            return {"tier": "restricted", "reason": reason}
+
+    return {"tier": "safe", "reason": "Strictly read-only inspection command."}
+
+
+def _is_sensitive_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in ("LOCALDESK_API_TOKEN", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        return True
+    if upper.startswith(("OPENAI_", "ANTHROPIC_", "GEMINI_", "LOCALDESK_")):
+        return True
+    if upper.endswith(("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_PASS", "_PRIVATE_KEY")):
+        return True
+    return False
+
+
+def _build_restricted_shell_env() -> dict[str, str]:
+    """Return a minimal, secret-scrubbed environment for run_shell subprocesses."""
+    if platform.system() == "Windows":
+        allowed_keys = (
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LANG",
+            "TEMP",
+            "TMP",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "NUMBER_OF_PROCESSORS",
+            "OS",
+            "PROCESSOR_ARCHITECTURE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+        )
+    else:
+        allowed_keys = (
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+        )
+
+    env: dict[str, str] = {}
+    for key in allowed_keys:
+        if _is_sensitive_env_key(key):
+            continue
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+
+    env.setdefault("PATH", os.defpath)
+    env.setdefault("HOME", str(Path.home()))
+    env.setdefault("LANG", "C.UTF-8")
+    tmp_dir = env.get("TMP") or env.get("TMPDIR") or tempfile.gettempdir()
+    env.setdefault("TMP", tmp_dir)
+    if platform.system() != "Windows":
+        env.setdefault("TMPDIR", tmp_dir)
+    return env
+
+
+def _drain_stream_bounded(stream: Any, buf: bytearray, max_bytes: int, truncated_flag: list[bool]) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = max_bytes - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated_flag[0] = True
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _run_bounded_shell(
+    argv: list[str],
+    cwd: str,
+    env: dict[str, str],
+    timeout: int,
+    max_capture_bytes: int = RUN_SHELL_MAX_CAPTURE_BYTES,
+) -> tuple[int, str, str, bool]:
+    """Run a subprocess with bounded stdout/stderr buffering and clean process-group kill on timeout."""
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "shell": False,
+    }
+    is_win = platform.system() == "Windows"
+    if not is_win:
+        kwargs["start_new_session"] = True
+    else:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+    proc = subprocess.Popen(argv, **kwargs)
+    out_buf = bytearray()
+    err_buf = bytearray()
+    out_trunc = [False]
+    err_trunc = [False]
+    t_out = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stdout, out_buf, max_capture_bytes, out_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stderr, err_buf, max_capture_bytes, err_trunc),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            if not is_win and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        proc.wait(timeout=5)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        raise
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    stdout = out_buf.decode("utf-8", errors="replace")
+    stderr = err_buf.decode("utf-8", errors="replace")
+    return rc, stdout, stderr, (out_trunc[0] or err_trunc[0])
 
 
 def _get_mem_info() -> dict[str, str]:
@@ -281,11 +995,11 @@ def _get_mem_info() -> dict[str, str]:
                     ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
                 ]
 
-            stat = MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
-                info["MemTotal"] = f"{stat.ullTotalPhys / (1024**3):.2f} GB"
-                info["MemAvailable"] = f"{stat.ullAvailPhys / (1024**3):.2f} GB"
+            stat_obj = MEMORYSTATUSEX()
+            stat_obj.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat_obj)):  # type: ignore[attr-defined]
+                info["MemTotal"] = f"{stat_obj.ullTotalPhys / (1024**3):.2f} GB"
+                info["MemAvailable"] = f"{stat_obj.ullAvailPhys / (1024**3):.2f} GB"
         except Exception:
             pass
         return info
@@ -312,7 +1026,8 @@ def _shell_command_argv(cmd: str) -> list[str]:
         if pwsh:
             return [pwsh, "-NoProfile", "-NonInteractive", "-Command", cmd]
         return ["cmd", "/c", cmd]
-    return ["bash", "-lc", cmd]
+    # Use -c (non-login) so shell profiles do not re-inject scrubbed secret env vars.
+    return ["bash", "-c", cmd]
 
 
 def _format_task(t: dict[str, Any]) -> str:
@@ -505,7 +1220,12 @@ def _win_find_uwp_app_id(query: str) -> str | None:
         return None
 
 
-def _open_app(target: str, app_args: list[str], workspace_dir: str) -> str:
+def _open_app(
+    target: str,
+    app_args: list[str],
+    workspace_dir: str,
+    allowed_dirs: list[str] | None = None,
+) -> str:
     clean = str(target or "").strip()
     if not clean:
         return "Error: target is required."
@@ -541,17 +1261,24 @@ def _open_app(target: str, app_args: list[str], workspace_dir: str) -> str:
         candidate_path = Path(clean).expanduser()
         if not candidate_path.is_absolute():
             ws_candidate = Path(workspace_dir).expanduser() / candidate_path
-            if ws_candidate.exists():
+            if ws_candidate.exists() or os.path.islink(ws_candidate):
                 candidate_path = ws_candidate
-        if candidate_path.exists():
-            resolved = candidate_path.resolve()
+        if candidate_path.exists() or os.path.islink(candidate_path):
+            try:
+                resolved = resolve_allowed_path(clean, workspace_dir, allowed_dirs=allowed_dirs)
+            except PermissionError as exc:
+                return f"Error: {exc}"
             if system == "Windows" and hasattr(os, "startfile"):
                 if safe_args and resolved.suffix.lower() in (".exe", ".com"):
                     _spawn_detached([str(resolved), *safe_args], cwd=cwd)
                 else:
                     os.startfile(str(resolved))  # type: ignore[attr-defined]
             else:
-                if resolved.is_file() and os.access(resolved, os.X_OK) and resolved.suffix.lower() not in (".txt", ".md", ".pdf", ".png", ".jpg"):
+                if (
+                    resolved.is_file()
+                    and os.access(resolved, os.X_OK)
+                    and resolved.suffix.lower() not in (".txt", ".md", ".pdf", ".png", ".jpg")
+                ):
                     _spawn_detached([str(resolved), *safe_args], cwd=cwd)
                 else:
                     opener = shutil.which("open") if system == "Darwin" else shutil.which("xdg-open")
@@ -623,19 +1350,235 @@ def _open_app(target: str, app_args: list[str], workspace_dir: str) -> str:
     return f"Error: Could not find application '{clean}' on {system}. Try passing the exact executable name or path."
 
 
+def _open_readonly_nofollow(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    return os.open(str(path), flags)
+
+
+def _stream_read_file(target: Path, start_line: int, end_line: int | None) -> str:
+    """Stream text lines with O_NOFOLLOW, 2 MB read cap, and 12000-char output cap."""
+    try:
+        fd = _open_readonly_nofollow(target)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "Error: Refusing to follow symlink while reading file."
+        if exc.errno == errno.ENOENT:
+            return f"Error: File not found: {target}"
+        if exc.errno == errno.EISDIR:
+            return f"Error: Not a regular file: {target}"
+        return f"Error: Cannot open file: {exc}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return f"Error: File not found or not a regular file: {target}"
+    except OSError as exc:
+        os.close(fd)
+        return f"Error: Cannot stat file: {exc}"
+
+    line_no = 0
+    at_line_start = True
+    line_prefix_added = False
+    bytes_read = 0
+    out_parts: list[str] = []
+    out_chars = 0
+    truncated = False
+    hit_byte_cap = False
+
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            remaining = READ_FILE_MAX_BYTES - bytes_read
+            if remaining <= 0:
+                hit_byte_cap = True
+                break
+            chunk = f.readline(min(remaining, 65536))
+            if not chunk:
+                break
+            bytes_read += len(chunk)
+            if at_line_start:
+                line_no += 1
+                line_prefix_added = False
+            at_line_start = chunk.endswith(b"\n")
+
+            if end_line is not None and line_no > end_line:
+                break
+            if line_no < start_line:
+                continue
+
+            text_chunk = chunk.decode("utf-8", errors="replace")
+            if text_chunk.endswith("\r\n"):
+                text_chunk = text_chunk[:-2]
+            elif text_chunk.endswith("\n"):
+                text_chunk = text_chunk[:-1]
+
+            if not line_prefix_added:
+                prefix = ("\n" if out_parts else "") + f"{line_no}: "
+                line_prefix_added = True
+            else:
+                prefix = ""
+            addition = prefix + text_chunk
+
+            if out_chars + len(addition) > READ_FILE_MAX_CHARS:
+                keep = READ_FILE_MAX_CHARS - out_chars
+                if keep > 0:
+                    out_parts.append(addition[:keep])
+                truncated = True
+                break
+            out_parts.append(addition)
+            out_chars += len(addition)
+
+    if not out_parts:
+        if hit_byte_cap and line_no < start_line:
+            return f"(reached 2 MB read cap at line {line_no} before start_line {start_line})"
+        if start_line > line_no and line_no > 0:
+            return f"(start_line {start_line} is past end of file; total lines: {line_no})"
+        return "(empty file)"
+
+    result = "".join(out_parts)
+    if truncated:
+        return result + "\n... [truncated]"
+    if hit_byte_cap:
+        return result + "\n... [stopped at 2 MB read cap]"
+    return result
+
+
+def _atomic_write_nofollow(target: Path, content: str, allowed_roots: list[Path]) -> None:
+    """Create parent dirs within allowed roots and write atomically using O_NOFOLLOW/dir_fd on POSIX."""
+    data = content.encode("utf-8")
+    parent = target.parent
+
+    # Create missing parent dirs without traversing symlinks
+    if not parent.exists():
+        matching_root: Path | None = None
+        for root in allowed_roots:
+            try:
+                if parent.is_relative_to(root):
+                    matching_root = root
+                    break
+            except ValueError:
+                continue
+        if matching_root is None:
+            raise PermissionError("Access denied: target parent directory is outside allowed roots.")
+        cur = matching_root
+        for part in parent.relative_to(matching_root).parts:
+            cur = cur / part
+            if os.path.islink(cur):
+                raise PermissionError("Access denied: refusing to traverse symlink while creating directory.")
+            if not cur.exists():
+                cur.mkdir(exist_ok=True)
+            elif not cur.is_dir():
+                raise NotADirectoryError(f"Parent path is not a directory: {cur}")
+
+    if not _is_within_roots(Path(os.path.realpath(str(parent))), allowed_roots):
+        raise PermissionError("Access denied: target parent directory escapes allowed directories.")
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    use_dir_fd = (
+        platform.system() != "Windows"
+        and hasattr(os, "O_DIRECTORY")
+        and nofollow != 0
+        and os.open in os.supports_dir_fd
+        and os.replace in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+    tmp_base = f".{target.name}.{os.getpid()}.{threading.get_ident()}"
+
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+        try:
+            dir_fd = os.open(str(parent), dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError("Access denied: target parent directory is a symlink.") from exc
+            raise
+        tmp_name = ""
+        try:
+            fd = -1
+            for attempt in range(8):
+                cand = f"{tmp_base}.{attempt}.tmp"
+                try:
+                    fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644, dir_fd=dir_fd)
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd < 0:
+                raise OSError("Could not create temporary file for atomic write.")
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("Short write while saving file.")
+                    written += n
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = ""
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            os.close(dir_fd)
+        return
+
+    # Windows / fallback path
+    if os.path.islink(parent):
+        raise PermissionError("Access denied: target parent directory is a symlink.")
+    tmp_path: Path | None = None
+    fd = -1
+    for attempt in range(8):
+        cand_path = parent / f"{tmp_base}.{attempt}.tmp"
+        try:
+            fd = os.open(str(cand_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+            tmp_path = cand_path
+            break
+        except FileExistsError:
+            continue
+    if fd < 0 or tmp_path is None:
+        raise OSError("Could not create temporary file for atomic write.")
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write while saving file.")
+                written += n
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_path), str(target))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def execute_tool(
     name: str,
     args: dict[str, Any],
     workspace_dir: str,
     db: Any = None,
     conversation_id: str | None = None,
+    allowed_dirs: list[str] | None = None,
+    allow_privileged_shell: bool = False,
 ) -> str:
     """Execute a tool and return a concise string result."""
     try:
         if name == "open_app":
             raw_args = args.get("args")
             app_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
-            return _open_app(str(args.get("target") or ""), app_args, workspace_dir)
+            return _open_app(str(args.get("target") or ""), app_args, workspace_dir, allowed_dirs=allowed_dirs)
 
         if name == "read_screen":
             from backend.ocr import OCRError, capture_and_ocr
@@ -646,6 +1589,7 @@ def execute_tool(
                     image_path=str(args.get("image_path") or "") or None,
                     workspace_dir=workspace_dir,
                     language=str(args.get("language") or "en"),
+                    allowed_dirs=allowed_dirs,
                 )
             except OCRError as exc:
                 return f"Error: {exc}"
@@ -760,16 +1704,30 @@ def execute_tool(
             )
 
         if name == "list_dir":
-            target = _resolve_path(args.get("path"), workspace_dir)
-            if not target.exists():
-                return f"Error: Directory does not exist: {target}"
+            target = resolve_allowed_path(args.get("path"), workspace_dir, allowed_dirs=allowed_dirs, must_exist=True)
             if not target.is_dir():
                 return f"Error: Not a directory: {target}"
-            entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            allowed_roots = get_allowed_roots(workspace_dir, allowed_dirs)
+            def _dir_sort_key(p: Path) -> tuple[bool, str]:
+                try:
+                    is_real_dir = stat.S_ISDIR(p.lstat().st_mode)
+                except OSError:
+                    is_real_dir = False
+                return (not is_real_dir, p.name.lower())
+
+            entries = sorted(target.iterdir(), key=_dir_sort_key)
             lines = []
             for entry in entries[:200]:
                 try:
-                    suffix = "/" if entry.is_dir() else f" ({entry.stat().st_size} B)"
+                    if entry.is_symlink():
+                        try:
+                            link_real = Path(os.path.realpath(str(entry)))
+                            suffix = " [symlink]" if _is_within_roots(link_real, allowed_roots) else " [blocked symlink]"
+                        except (RuntimeError, OSError):
+                            suffix = " [blocked symlink]"
+                    else:
+                        lst = entry.lstat()
+                        suffix = "/" if stat.S_ISDIR(lst.st_mode) else f" ({lst.st_size} B)"
                 except OSError:
                     suffix = ""
                 lines.append(f"{entry.name}{suffix}")
@@ -777,53 +1735,63 @@ def execute_tool(
             return f"Contents of {target}:\n" + ("\n".join(lines) if lines else "(empty)") + extra
 
         if name == "read_file":
-            target = _resolve_path(args.get("path"), workspace_dir)
-            from backend.config import get_config_path
-
-            if target == get_config_path().resolve() or (
-                target.name.lower() == "config.json" and "localdesk-ai" in str(target).lower()
-            ):
-                return "Error: Reading LocalDesk AI's config.json is blocked to protect saved API keys."
-            if not target.exists() or not target.is_file():
-                return f"Error: File not found: {target}"
-            text = target.read_text(encoding="utf-8", errors="replace")
-            lines = text.splitlines()
+            target = resolve_allowed_path(args.get("path"), workspace_dir, allowed_dirs=allowed_dirs)
             start = max(1, int(args["start_line"])) if args.get("start_line") is not None else 1
-            if start > len(lines) and lines:
-                return f"(start_line {start} is past end of file; total lines: {len(lines)})"
-            if args.get("end_line") is not None:
-                raw_end = int(args["end_line"])
-                if raw_end <= 0:
+            raw_end = args.get("end_line")
+            if raw_end is not None:
+                end_int = int(raw_end)
+                if end_int <= 0 or end_int < start:
                     return "(no lines in requested range)"
-                end = min(len(lines), max(start - 1, raw_end))
+                end_line: int | None = end_int
             else:
-                end = len(lines)
-            slice_lines = lines[start - 1 : end]
-            joined = "\n".join(f"{i}: {line}" for i, line in enumerate(slice_lines, start=start))
-            if len(joined) > 12000:
-                joined = joined[:12000] + "\n... [truncated]"
-            return joined or "(empty file)"
+                end_line = None
+            return _stream_read_file(target, start, end_line)
 
         if name == "write_file":
-            target = _resolve_path(args.get("path"), workspace_dir)
+            target = resolve_allowed_path(args.get("path"), workspace_dir, allowed_dirs=allowed_dirs)
             content = str(args.get("content", ""))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-            tmp.write_text(content, encoding="utf-8")
-            tmp.replace(target)
+            allowed_roots = get_allowed_roots(workspace_dir, allowed_dirs)
+            _atomic_write_nofollow(target, content, allowed_roots)
             return f"Wrote {len(content)} characters to {target}"
 
         if name == "search_files":
             pattern = str(args.get("pattern", "")).strip()
             if not pattern:
                 return "Error: pattern is required"
-            target = _resolve_path(args.get("path"), workspace_dir)
-            if not target.exists():
-                return f"Error: Path does not exist: {target}"
+            target = resolve_allowed_path(args.get("path"), workspace_dir, allowed_dirs=allowed_dirs, must_exist=True)
+            allowed_roots = get_allowed_roots(workspace_dir, allowed_dirs)
             rg = shutil.which("rg")
             if rg:
+                rg_argv = [
+                    rg,
+                    "-n",
+                    "--no-follow",
+                    "--max-filesize",
+                    "512K",
+                    "--max-count",
+                    str(SEARCH_MAX_MATCHES),
+                    "-g",
+                    "!.env",
+                    "-g",
+                    "!.env.*",
+                    "-g",
+                    "!.ssh/**",
+                    "-g",
+                    "!.gnupg/**",
+                    "-g",
+                    "!.aws/**",
+                    "-g",
+                    "!auth.json",
+                    "-g",
+                    "!history.db*",
+                    "-g",
+                    "!localdesk.log*",
+                    "--",
+                    pattern,
+                    str(target),
+                ]
                 proc = subprocess.run(
-                    [rg, "-n", "--max-count", "50", "--", pattern, str(target)],
+                    rg_argv,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -834,51 +1802,107 @@ def execute_tool(
                 if proc.returncode == 2:
                     err = (proc.stderr or "").strip()
                     return f"Error: Invalid search pattern: {err[:400]}"
-                out = proc.stdout.strip()
-                return out[:8000] if out else "No matches found."
+                safe_lines: list[str] = []
+                for line in (proc.stdout or "").splitlines():
+                    if not line:
+                        continue
+                    path_part = line.split(":", 1)[0]
+                    if _is_sensitive_path(Path(path_part)):
+                        continue
+                    safe_lines.append(line[:240])
+                    if len(safe_lines) >= SEARCH_MAX_MATCHES:
+                        break
+                out = "\n".join(safe_lines)
+                if len(out) > SEARCH_MAX_CHARS:
+                    out = out[:SEARCH_MAX_CHARS] + "\n... [truncated]"
+                return out if out else "No matches found."
+
             matches: list[str] = []
-            for root, dirs, files in os.walk(target):
-                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            total_chars = 0
+            for root, dirs, files in os.walk(target, followlinks=False):
+                next_dirs: list[str] = []
+                for d in dirs:
+                    if d in SKIP_DIRS or d.lower() in _SENSITIVE_DIRS:
+                        continue
+                    dpath = Path(root) / d
+                    if os.path.islink(dpath):
+                        continue
+                    next_dirs.append(d)
+                dirs[:] = next_dirs
                 for fname in files:
                     fpath = Path(root) / fname
-                    if pattern.lower() in fname.lower():
-                        matches.append(f"FILE: {fpath}")
-                    try:
-                        if fpath.stat().st_size > 512_000:
+                    if _is_sensitive_path(fpath):
+                        continue
+                    if os.path.islink(fpath):
+                        try:
+                            real_fp = Path(os.path.realpath(str(fpath)))
+                            if not _is_within_roots(real_fp, allowed_roots) or _is_sensitive_path(real_fp):
+                                continue
+                        except (RuntimeError, OSError):
                             continue
-                        for idx, line in enumerate(
-                            fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
-                        ):
-                            if pattern in line:
-                                matches.append(f"{fpath}:{idx}: {line[:200]}")
-                                if len(matches) >= 50:
-                                    return "\n".join(matches)
+                    if pattern.lower() in fname.lower():
+                        entry_line = f"FILE: {fpath}"
+                        matches.append(entry_line)
+                        total_chars += len(entry_line) + 1
+                        if len(matches) >= SEARCH_MAX_MATCHES or total_chars >= SEARCH_MAX_CHARS:
+                            return "\n".join(matches)[:SEARCH_MAX_CHARS]
+                    try:
+                        fd = _open_readonly_nofollow(fpath)
                     except OSError:
                         continue
-            return "\n".join(matches) if matches else "No matches found."
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > SEARCH_MAX_FILE_BYTES:
+                            os.close(fd)
+                            continue
+                    except OSError:
+                        os.close(fd)
+                        continue
+                    try:
+                        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                            for idx, line in enumerate(f, 1):
+                                if pattern in line:
+                                    hit = f"{fpath}:{idx}: {line.rstrip()[:200]}"
+                                    matches.append(hit)
+                                    total_chars += len(hit) + 1
+                                    if len(matches) >= SEARCH_MAX_MATCHES or total_chars >= SEARCH_MAX_CHARS:
+                                        return "\n".join(matches)[:SEARCH_MAX_CHARS]
+                    except OSError:
+                        continue
+            return "\n".join(matches)[:SEARCH_MAX_CHARS] if matches else "No matches found."
 
         if name == "run_shell":
             cmd = str(args.get("command", "")).strip()
             if not cmd:
                 return "Error: command is required"
+            shell_cls = classify_shell_command(cmd)
+            if shell_cls["tier"] == "privileged" and not allow_privileged_shell:
+                return (
+                    f"Error: Privileged shell command blocked ({shell_cls['reason']}). "
+                    "To allow privileged commands, enable 'Allow Privileged Shell' in Settings -> Security."
+                )
             timeout = min(120, max(1, int(args.get("timeout") or 30)))
             cwd = workspace_dir if os.path.isdir(workspace_dir) else str(Path.home())
-            proc = subprocess.run(
+            env = _build_restricted_shell_env()
+            rc, stdout, stderr, capture_truncated = _run_bounded_shell(
                 _shell_command_argv(cmd),
                 cwd=cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
+                env=env,
                 timeout=timeout,
+                max_capture_bytes=RUN_SHELL_MAX_CAPTURE_BYTES,
             )
-            out = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")
-            if len(out) > 8000:
-                out = out[:8000] + "\n... [truncated]"
-            return f"Exit code: {proc.returncode}\n{out.strip()}".strip()
+            out = (stdout or "") + (f"\n[stderr]\n{stderr}" if stderr else "")
+            if len(out) > RUN_SHELL_MAX_CHARS:
+                out = out[:RUN_SHELL_MAX_CHARS] + "\n... [truncated]"
+            elif capture_truncated:
+                out = out.rstrip() + "\n... [truncated]"
+            return f"Exit code: {rc}\n{out.strip()}".strip()
 
         return f"Error: Unknown tool '{name}'"
+    except PermissionError as exc:
+        return f"Error: {exc}"
+    except FileNotFoundError as exc:
+        return f"Error: {exc}"
     except subprocess.TimeoutExpired:
         return f"Error: Tool '{name}' timed out."
     except Exception as exc:

@@ -71,6 +71,7 @@
     clearDoneTasksBtn: $("clear-done-tasks-btn"),
     clearChatBtn: $("clear-chat-btn"),
     clearAllBtn: $("clear-all-btn"),
+    signOutBtn: $("sign-out-btn"),
     voiceStatusBar: $("voice-status-bar"),
     voiceLevelFill: $("voice-level-fill"),
     voiceStatusText: $("voice-status-text"),
@@ -278,15 +279,42 @@
     });
   }
 
+  function redirectToLogin() {
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    location.replace(`/login?next=${encodeURIComponent(next)}`);
+  }
+
+  function buildHttpError(res, data, { skipAuthRedirect = false } = {}) {
+    if (res.status === 401 && !skipAuthRedirect) {
+      redirectToLogin();
+    }
+    let msg = data.error || `HTTP ${res.status}`;
+    if (res.status === 429) {
+      const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+      const bodySec = Number.parseInt(String(data.retry_after || ""), 10);
+      const waitSec = Number.isFinite(hdr) && hdr > 0 ? hdr : Number.isFinite(bodySec) && bodySec > 0 ? bodySec : 60;
+      msg = `Rate limit reached. Please wait ${waitSec}s and try again.`;
+    } else if (res.status === 503) {
+      const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+      const suffix = Number.isFinite(hdr) && hdr > 0 ? ` Retry in ${hdr}s.` : "";
+      msg = `${data.error || "Server is busy."}${suffix}`;
+    }
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    return err;
+  }
+
   async function apiJson(url, opts = {}) {
-    const headers = { ...(opts.headers || {}) };
-    if (opts.body !== undefined && !("Content-Type" in headers)) {
+    const { skipAuthRedirect = false, ...fetchOpts } = opts;
+    const headers = { ...(fetchOpts.headers || {}) };
+    if (fetchOpts.body !== undefined && !("Content-Type" in headers)) {
       headers["Content-Type"] = "application/json";
     }
-    const res = await fetch(url, { ...opts, headers });
+    const res = await fetch(url, { ...fetchOpts, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw buildHttpError(res, data, { skipAuthRedirect });
     }
     return data;
   }
@@ -584,7 +612,7 @@
 
   async function loadHealth() {
     try {
-      const data = await apiJson("/api/health");
+      const data = await apiJson("/api/system");
       const osName = data.os_name || "Desktop";
       els.emptyHeading.textContent = `Ready on your ${osName} Desktop`;
       const ramLine = (data.system_info || "")
@@ -796,7 +824,7 @@
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
+        throw buildHttpError(res, errData);
       }
 
       const reader = res.body.getReader();
@@ -834,11 +862,45 @@
           toolCards.set(payload.tool_id, tc);
         } else if (evType === "approval_required") {
           const tc = createToolCard(payload.name, payload.arguments, "Waiting for approval");
+          const rawTier = String(payload.risk_tier || "").toLowerCase();
+          const tier = ["safe", "restricted", "privileged"].includes(rawTier) ? rawTier : "normal";
+          tc.card.classList.add("approval-card", `approval-${tier}`);
+
+          if (payload.risk_tier || payload.risk_reason) {
+            const metaRow = document.createElement("div");
+            metaRow.className = "risk-meta";
+
+            const badge = document.createElement("span");
+            badge.className = `risk-badge risk-${tier}`;
+            const labelMap = {
+              safe: "✓ Safe",
+              restricted: "! Restricted",
+              privileged: "▲ Privileged",
+              normal: "• Standard",
+            };
+            badge.textContent = labelMap[tier] || labelMap.normal;
+            metaRow.appendChild(badge);
+
+            if (payload.risk_reason) {
+              const reason = document.createElement("span");
+              reason.className = "risk-reason";
+              reason.textContent = String(payload.risk_reason);
+              metaRow.appendChild(reason);
+            }
+
+            const headEl = tc.card.querySelector(".tool-card-head");
+            if (headEl && headEl.nextSibling) {
+              tc.card.insertBefore(metaRow, headEl.nextSibling);
+            } else {
+              tc.card.appendChild(metaRow);
+            }
+          }
+
           const actions = document.createElement("div");
           actions.className = "approval-actions";
           const approveBtn = document.createElement("button");
           approveBtn.type = "button";
-          approveBtn.className = "btn btn-primary btn-sm";
+          approveBtn.className = tier === "privileged" ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
           approveBtn.textContent = "Approve & Run";
           const denyBtn = document.createElement("button");
           denyBtn.type = "button";
@@ -1043,7 +1105,7 @@
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
+        throw buildHttpError(res, errData);
       }
       const blob = await res.blob();
       await playAudioBlob(blob, btn);
@@ -2059,6 +2121,16 @@
   els.newChatBtn.addEventListener("click", createNewChat);
   els.clearChatBtn.addEventListener("click", clearCurrentChat);
   els.clearAllBtn.addEventListener("click", clearAllChats);
+  els.signOutBtn?.addEventListener("click", async () => {
+    els.signOutBtn.disabled = true;
+    try {
+      await apiJson("/api/auth/logout", { method: "POST", skipAuthRedirect: true });
+    } catch {
+      // redirect regardless so session state resets cleanly
+    } finally {
+      location.replace("/login");
+    }
+  });
 
   els.toggleSidebarBtn.addEventListener("click", () => {
     if (window.innerWidth <= 768) {
@@ -2136,5 +2208,5 @@
   });
 
   // Parallel initial load
-  Promise.all([loadConfig(), loadConversations(), loadTasks(), loadHealth()]);
+  Promise.all([loadConfig(), loadConversations(), loadTasks(), loadHealth()]).catch(() => {});
 })();

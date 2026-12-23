@@ -13,7 +13,17 @@ from typing import Any, Callable
 from backend.config import HistoryDB
 from backend.logs import log_event
 from backend.providers import ProviderError, chat_completion
-from backend.tools import TOOL_SCHEMAS, execute_tool, is_read_only_tool
+from backend.tools import (
+    TOOL_SCHEMAS,
+    classify_shell_command,
+    execute_tool,
+    is_read_only_tool,
+    resolve_allowed_path,
+)
+
+MAX_TOOL_RESULT_CONTEXT_CHARS = 6000
+MAX_HISTORY_MESSAGES = 16
+MAX_HISTORY_MSG_CHARS = 4000
 
 # Pending approval requests: approval_id -> {"event": Event, "approved": bool}
 _PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
@@ -61,19 +71,33 @@ def _wait_for_approval(
             _PENDING_APPROVALS.pop(approval_id, None)
 
 
-def _is_outside_workspace(tname: str, targs: dict[str, Any], workspace_dir: str) -> bool:
-    if tname not in ("list_dir", "read_file", "search_files"):
-        return False
-    raw_path = str(targs.get("path") or "").strip()
-    if not raw_path:
+def _is_outside_workspace(
+    tname: str,
+    targs: dict[str, Any],
+    workspace_dir: str,
+    allowed_dirs: list[str] | None = None,
+) -> bool:
+    if tname in ("list_dir", "read_file", "search_files", "write_file"):
+        raw_path = str(targs.get("path") or "").strip()
+        if not raw_path:
+            return False
+    elif tname == "read_screen" and str(targs.get("target") or "").strip().lower() == "image":
+        raw_path = str(targs.get("image_path") or "").strip()
+        if not raw_path:
+            return False
+    else:
         return False
     try:
-        base = Path(workspace_dir).expanduser().resolve()
-        p = Path(raw_path).expanduser()
-        target = p.resolve() if p.is_absolute() else (base / p).resolve()
-        return not target.is_relative_to(base)
+        resolve_allowed_path(raw_path, workspace_dir, allowed_dirs=allowed_dirs)
+        return False
     except Exception:
         return True
+
+
+def _trim_for_context(text: str, limit: int = MAX_TOOL_RESULT_CONTEXT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + f"\n... [truncated {len(text) - limit} chars for context]"
 
 
 def _extract_fallback_tool_call(text: str) -> list[dict[str, Any]]:
@@ -122,6 +146,8 @@ def run_agent_turn(
         return
 
     workspace_dir = cfg.get("workspace_dir") or "."
+    allowed_dirs = cfg.get("allowed_dirs") if isinstance(cfg.get("allowed_dirs"), list) else None
+    allow_privileged_shell = bool(cfg.get("allow_privileged_shell", False))
     execution_mode = cfg.get("execution_mode", "ask")
     os_name = platform.system()
     system_prompt = cfg.get("system_prompt") or ""
@@ -131,7 +157,8 @@ def run_agent_turn(
             "Use tools when the user asks you to inspect files, check the system, or perform tasks. "
             "To open desktop applications, software, folders, files, or websites, ALWAYS use `open_app` instead of `run_shell` so GUI apps launch detached without blocking. "
             "To read text on the user's screen or inside a screenshot/image file, use `read_screen`. "
-            "For multi-step or long-running tasks, use `manage_task` and `list_tasks` to persist status, plan, steps, errors, retries, and approvals in SQLite."
+            "For multi-step or long-running tasks, use `manage_task` and `list_tasks` to persist status, plan, steps, errors, retries, and approvals in SQLite. "
+            "File access is restricted to the workspace and configured allowed directories; shell commands always require user approval."
         )
         try:
             active_tasks = [
@@ -148,12 +175,16 @@ def run_agent_turn(
         except Exception:
             pass
 
-    # Filter user/assistant FIRST so heavy tool rows never crowd out the user's question
+    # Filter user/assistant FIRST so heavy tool rows never crowd out the user's question.
+    # Keep history compact for 12 GB RAM / Intel i3 local Ollama models.
     all_history = [h for h in db.get_messages(conversation_id) if h["role"] in ("user", "assistant")]
-    history = all_history[-24:]
+    history = all_history[-MAX_HISTORY_MESSAGES:]
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    for h in history:
-        llm_messages.append({"role": h["role"], "content": h["content"]})
+    for idx, h in enumerate(history):
+        msg_content = str(h.get("content") or "")
+        if idx < len(history) - 1 and len(msg_content) > MAX_HISTORY_MSG_CHARS:
+            msg_content = _trim_for_context(msg_content, MAX_HISTORY_MSG_CHARS)
+        llm_messages.append({"role": h["role"], "content": msg_content})
 
     tools = TOOL_SCHEMAS if enable_tools else None
     raw_steps = cfg.get("max_steps", 8)
@@ -244,17 +275,46 @@ def run_agent_turn(
             tid = tc.get("id") or str(uuid.uuid4())[:8]
 
             is_destructive_task_op = tname == "manage_task" and str(targs.get("action") or "").strip() == "delete"
-            outside_ws = _is_outside_workspace(tname, targs, workspace_dir)
-            needs_approval = execution_mode != "auto" and (
-                not is_read_only_tool(tname) or is_destructive_task_op or outside_ws
-            )
+            outside_allowed = _is_outside_workspace(tname, targs, workspace_dir, allowed_dirs=allowed_dirs)
+
+            risk_tier = "normal"
+            risk_reason = ""
+            if tname == "run_shell":
+                shell_cls = classify_shell_command(str(targs.get("command") or ""))
+                risk_tier = str(shell_cls.get("tier") or "restricted")
+                risk_reason = str(shell_cls.get("reason") or "")
+            elif is_destructive_task_op:
+                risk_tier = "restricted"
+                risk_reason = "Deletes a persistent task from SQLite."
+            elif tname == "write_file":
+                risk_tier = "restricted"
+                risk_reason = "Creates or overwrites a file on disk."
+            elif outside_allowed:
+                risk_tier = "restricted"
+                risk_reason = "Target path is outside allowed directories or protected."
+            elif tname == "open_app":
+                risk_tier = "normal"
+                risk_reason = "Launches an external application, file, or URL."
+
+            if tname == "run_shell":
+                # Mandatory explicit approval for EVERY shell command, even in execution_mode == "auto".
+                needs_approval = True
+            else:
+                needs_approval = execution_mode != "auto" and (
+                    not is_read_only_tool(tname) or is_destructive_task_op or outside_allowed
+                )
             approved = True
 
             if needs_approval:
                 approval_id = str(uuid.uuid4())
                 ev = _register_approval(approval_id)
                 try:
-                    log_event("INFO", "tool", f"Approval requested: {tname}", targs)
+                    log_event(
+                        "INFO",
+                        "tool",
+                        f"Approval requested: {tname} (risk_tier={risk_tier})",
+                        {"arguments": targs, "risk_tier": risk_tier, "risk_reason": risk_reason},
+                    )
                     emit(
                         "approval_required",
                         {
@@ -262,6 +322,8 @@ def run_agent_turn(
                             "tool_id": tid,
                             "name": tname,
                             "arguments": targs,
+                            "risk_tier": risk_tier,
+                            "risk_reason": risk_reason,
                         },
                     )
                     approved = _wait_for_approval(approval_id, cancel_event=cancel_event, ev=ev)
@@ -275,16 +337,29 @@ def run_agent_turn(
                 emit("tool_start", {"tool_id": tid, "name": tname, "arguments": targs})
 
             if approved:
-                result = execute_tool(tname, targs, workspace_dir, db=db, conversation_id=conversation_id)
+                result = execute_tool(
+                    tname,
+                    targs,
+                    workspace_dir,
+                    db=db,
+                    conversation_id=conversation_id,
+                    allowed_dirs=allowed_dirs,
+                    allow_privileged_shell=allow_privileged_shell,
+                )
                 status = "completed"
                 lv = "WARN" if result.startswith("Error") else "INFO"
-                log_event(lv, "tool", f"Tool {tname} -> {status}", result[:600])
+                log_event(lv, "tool", f"Tool {tname} -> {status} (risk_tier={risk_tier})", result[:600])
                 if tname == "manage_task":
                     emit("tasks_updated", {"task_id": targs.get("task_id", "")})
             else:
                 result = "User denied permission to run this action."
                 status = "denied"
-                log_event("WARN", "tool", f"Tool {tname} denied by user or timed out", targs)
+                log_event(
+                    "WARN",
+                    "tool",
+                    f"Tool {tname} denied by user or timed out (risk_tier={risk_tier})",
+                    {"arguments": targs, "risk_tier": risk_tier, "risk_reason": risk_reason},
+                )
 
             emit(
                 "tool_result",
@@ -300,13 +375,14 @@ def run_agent_turn(
                 conversation_id,
                 "tool",
                 result,
-                meta={"name": tname, "arguments": targs, "status": status},
+                meta={"name": tname, "arguments": targs, "status": status, "risk_tier": risk_tier},
             )
+            context_result = _trim_for_context(result, MAX_TOOL_RESULT_CONTEXT_CHARS)
             tool_ctx: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": tid,
                 "name": tname,
-                "content": result,
+                "content": context_result,
             }
             if tc.get("raw_id"):
                 tool_ctx["raw_tool_call_id"] = tc["raw_id"]

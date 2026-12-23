@@ -273,6 +273,20 @@ def detect_ocr_capabilities() -> dict[str, Any]:
     }
 
 
+def _low_priority_preexec() -> None:
+    if hasattr(os, "nice"):
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+
+
+def _tesseract_preexec() -> Any:
+    if platform.system() != "Windows" and hasattr(os, "nice"):
+        return _low_priority_preexec
+    return None
+
+
 def _run_tesseract(image_path: Path, language: str = "en") -> str:
     tess = _find_tesseract()
     if not tess:
@@ -287,6 +301,7 @@ def _run_tesseract(image_path: Path, language: str = "en") -> str:
     if tess_lang:
         argv.extend(["-l", tess_lang])
 
+    preexec = _tesseract_preexec()
     proc = subprocess.run(
         argv,
         capture_output=True,
@@ -295,6 +310,7 @@ def _run_tesseract(image_path: Path, language: str = "en") -> str:
         errors="replace",
         stdin=subprocess.DEVNULL,
         timeout=30,
+        preexec_fn=preexec,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -308,6 +324,7 @@ def _run_tesseract(image_path: Path, language: str = "en") -> str:
                 errors="replace",
                 stdin=subprocess.DEVNULL,
                 timeout=30,
+                preexec_fn=preexec,
             )
             if retry.returncode == 0:
                 return (retry.stdout or "").strip()
@@ -399,6 +416,8 @@ def _capture_posix_screenshot(out_path: Path, active_window: bool = False) -> st
 
 def ocr_image_file(image_path: Path, language: str = "en") -> tuple[str, str]:
     """Run offline OCR on an existing image file. Returns (extracted_text, engine_name)."""
+    if os.path.islink(image_path):
+        raise OCRError(f"Refusing to read symlink image path: {image_path}")
     if not image_path.is_file():
         raise OCRError(f"Image file not found: {image_path}")
     if image_path.suffix.lower() not in IMAGE_EXTENSIONS:
@@ -424,6 +443,7 @@ def capture_and_ocr(
     workspace_dir: str = ".",
     language: str = "en",
     max_chars: int = 12000,
+    allowed_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Capture screen / active window (or read an image file) and extract text via offline OCR."""
     mode = str(target or "screen").strip().lower()
@@ -436,10 +456,20 @@ def capture_and_ocr(
         raw_path = str(image_path or "").strip()
         if not raw_path:
             raise OCRError("image_path is required when target='image'.")
-        p = Path(raw_path).expanduser()
-        if not p.is_absolute():
-            p = Path(workspace_dir).expanduser().resolve() / p
-        text, engine = ocr_image_file(p.resolve(), language=language)
+        from backend.tools import resolve_allowed_path
+
+        try:
+            resolved = resolve_allowed_path(
+                raw_path,
+                workspace_dir=workspace_dir,
+                allowed_dirs=allowed_dirs,
+                must_exist=True,
+            )
+        except PermissionError as exc:
+            raise OCRError(str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise OCRError(f"Image file not found: {raw_path}") from exc
+        text, engine = ocr_image_file(resolved, language=language)
     else:
         with tempfile.TemporaryDirectory(prefix="localdesk_ocr_") as td:
             tmp_png = Path(td) / "capture.png"

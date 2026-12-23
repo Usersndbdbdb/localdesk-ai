@@ -8,14 +8,48 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from backend.limits import (
+    DEFAULT_AUTH_RATE_LIMIT_RPM,
+    DEFAULT_CHAT_RATE_LIMIT_RPM,
+    DEFAULT_MAX_ACTIVE_PER_CLIENT,
+    DEFAULT_MAX_CHAT_GLOBAL,
+    DEFAULT_MAX_HEAVY_MEDIA_GLOBAL,
+    DEFAULT_MAX_QUEUE_SIZE,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_RATE_LIMIT_RPM,
+)
 from backend.logs import log_event
 from backend.stt import DEFAULT_STT_CONFIG
 from backend.tts import DEFAULT_TTS_CONFIG
 
 _CONFIG_LOCK = threading.RLock()
+
+DEFAULT_LIMITS_CONFIG: dict[str, int] = {
+    "max_workers": DEFAULT_MAX_WORKERS,
+    "max_queue_size": DEFAULT_MAX_QUEUE_SIZE,
+    "rate_limit_rpm": DEFAULT_RATE_LIMIT_RPM,
+    "auth_rate_limit_rpm": DEFAULT_AUTH_RATE_LIMIT_RPM,
+    "chat_rate_limit_rpm": DEFAULT_CHAT_RATE_LIMIT_RPM,
+    "max_chat_global": DEFAULT_MAX_CHAT_GLOBAL,
+    "max_active_per_client": DEFAULT_MAX_ACTIVE_PER_CLIENT,
+    "max_heavy_media_global": DEFAULT_MAX_HEAVY_MEDIA_GLOBAL,
+}
+
+_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
+    "max_workers": (1, 64),
+    "max_queue_size": (1, 128),
+    "rate_limit_rpm": (1, 6000),
+    "auth_rate_limit_rpm": (1, 600),
+    "chat_rate_limit_rpm": (1, 600),
+    "max_chat_global": (1, 16),
+    "max_active_per_client": (1, 32),
+    "max_heavy_media_global": (1, 8),
+}
 
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     "ollama": {
@@ -84,6 +118,30 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+def _clean_string_list(val: Any) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    return [item.strip() for item in val if isinstance(item, str) and item.strip()]
+
+
+def _merge_limits(raw: Any) -> dict[str, int]:
+    merged = dict(DEFAULT_LIMITS_CONFIG)
+    if not isinstance(raw, dict):
+        return merged
+    for key, (lo, hi) in _LIMIT_BOUNDS.items():
+        if key not in raw:
+            continue
+        val = raw[key]
+        if isinstance(val, bool):
+            continue
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            continue
+        merged[key] = max(lo, min(hi, num))
+    return merged
+
+
 def get_data_dir() -> Path:
     env_dir = os.environ.get("LOCALDESK_DATA_DIR")
     if env_dir:
@@ -111,6 +169,13 @@ def _default_config() -> dict[str, Any]:
         "temperature": 0.3,
         "max_tokens": 2048,
         "max_steps": 8,
+        "trusted_origins": [],
+        "trusted_hosts": [],
+        "allowed_dirs": [],
+        "allow_privileged_shell": False,
+        "allow_remote_access": False,
+        "require_auth_for_localhost": True,
+        "limits": dict(DEFAULT_LIMITS_CONFIG),
         "providers": {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
         "tts": dict(DEFAULT_TTS_CONFIG),
         "stt": dict(DEFAULT_STT_CONFIG),
@@ -155,6 +220,16 @@ def load_config() -> dict[str, Any]:
         ):
             if k in loaded:
                 merged[k] = loaded[k]
+
+        for k in ("trusted_origins", "trusted_hosts", "allowed_dirs"):
+            if k in loaded:
+                merged[k] = _clean_string_list(loaded[k])
+
+        for k in ("allow_privileged_shell", "allow_remote_access", "require_auth_for_localhost"):
+            if isinstance(loaded.get(k), bool):
+                merged[k] = loaded[k]
+
+        merged["limits"] = _merge_limits(loaded.get("limits"))
 
         providers = {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()}
         loaded_providers = loaded.get("providers")
@@ -241,12 +316,29 @@ class HistoryDB:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA cache_size = -8000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            return conn
+        except Exception:
+            conn.close()
+            raise
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.OperationalError:
@@ -294,7 +386,7 @@ class HistoryDB:
     def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:
         cid = str(uuid.uuid4())
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
                 (cid, title[:120], now, now),
@@ -302,7 +394,7 @@ class HistoryDB:
         return {"id": cid, "title": title[:120], "created_at": now, "updated_at": now}
 
     def list_conversations(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
@@ -310,7 +402,7 @@ class HistoryDB:
         return [dict(r) for r in rows]
 
     def get_conversation(self, cid: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
                 (cid,),
@@ -318,7 +410,7 @@ class HistoryDB:
         return dict(row) if row else None
 
     def update_title(self, cid: str, title: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
                 (title[:120], time.time(), cid),
@@ -327,7 +419,7 @@ class HistoryDB:
     def clear_conversation(self, cid: str) -> bool:
         """Delete all messages in a conversation and reset its title."""
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             exists = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone()
             if not exists:
                 return False
@@ -340,12 +432,12 @@ class HistoryDB:
 
     def clear_all_conversations(self) -> int:
         """Delete all conversations and messages."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute("DELETE FROM conversations")
             return int(cur.rowcount or 0)
 
     def delete_conversation(self, cid: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
             return bool(cur.rowcount)
 
@@ -358,7 +450,7 @@ class HistoryDB:
     ) -> int:
         now = time.time()
         meta_json = json.dumps(meta or {})
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 "INSERT INTO messages (conversation_id, role, content, meta, created_at) VALUES (?, ?, ?, ?, ?)",
                 (cid, role, content, meta_json, now),
@@ -367,7 +459,7 @@ class HistoryDB:
             return int(cur.lastrowid)
 
     def get_messages(self, cid: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT id, role, content, meta, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC",
                 (cid,),
@@ -449,7 +541,7 @@ class HistoryDB:
         clean_errors = self._clean_str_list(errors)
         clean_approvals = self._clean_str_list(required_approvals)
         conv_ref = conversation_id if conversation_id and self.get_conversation(conversation_id) else None
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO tasks (
@@ -477,7 +569,7 @@ class HistoryDB:
         return self.get_task(tid)  # type: ignore[return-value]
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return self._decode_task(row) if row else None
 
@@ -485,7 +577,7 @@ class HistoryDB:
         safe_limit = max(1, min(200, int(limit or 100)))
         if status and status not in self.VALID_TASK_STATUSES:
             return []
-        with self._connect() as conn:
+        with self._connection() as conn:
             if status:
                 rows = conn.execute(
                     "SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
@@ -551,7 +643,7 @@ class HistoryDB:
                 retries += 1
 
             now = time.time()
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     """
                     UPDATE tasks
@@ -577,12 +669,12 @@ class HistoryDB:
             return self.get_task(task_id)
 
     def delete_task(self, task_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
             return bool(cur.rowcount)
 
     def clear_tasks(self, include_active: bool = False) -> int:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             if include_active:
                 cur = conn.execute("DELETE FROM tasks")
             else:

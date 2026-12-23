@@ -13,10 +13,9 @@
 
   const state = {
     config: null,
+    authStatus: null,
     draftProviders: {},
     currentEditorPid: null,
-    revealedKeyFor: null,
-    revealedKeyOriginal: "",
     apiKeyDirtyFor: null,
     ttsStatus: null,
     sttStatus: null,
@@ -24,7 +23,6 @@
     activeAudioUrl: null,
     ttsAbortCtrl: null,
     ttsReqSeq: 0,
-    revealReqSeq: 0,
     testConnSeq: 0,
     ollamaSeq: 0,
     detectTtsSeq: 0,
@@ -58,7 +56,6 @@
     providerApiKey: $("provider-api-key"),
     apiKeyStatus: $("api-key-status"),
     apiKeyHint: $("api-key-hint"),
-    toggleKeyVisBtn: $("toggle-key-visibility-btn"),
     clearKeyBtn: $("clear-key-btn"),
     testConnBtn: $("test-conn-btn"),
     testConnStatus: $("test-conn-status"),
@@ -111,6 +108,25 @@
     checkOcrBtn: $("check-ocr-btn"),
     ocrStatus: $("ocr-status"),
     configPathHint: $("config-path-hint"),
+    authMethodPill: $("auth-method-pill"),
+    reauthCurrentPassword: $("reauth-current-password"),
+    reauthNote: $("reauth-note"),
+    reauthError: $("reauth-error"),
+    trustedOrigins: $("trusted-origins"),
+    trustedHosts: $("trusted-hosts"),
+    allowedDirs: $("allowed-dirs"),
+    allowPrivilegedShell: $("allow-privileged-shell"),
+    limitMaxWorkers: $("limit-max-workers"),
+    limitRateLimitRpm: $("limit-rate-limit-rpm"),
+    limitMaxChatGlobal: $("limit-max-chat-global"),
+    limitsSummaryHint: $("limits-summary-hint"),
+    passwordForm: $("password-form"),
+    pwCurrent: $("pw-current"),
+    pwNew: $("pw-new"),
+    pwConfirm: $("pw-confirm"),
+    changePasswordBtn: $("change-password-btn"),
+    passwordStatus: $("password-status"),
+    signOutBtn: $("sign-out-btn"),
     logsCountPill: $("logs-count-pill"),
     logsLevelFilter: $("logs-level-filter"),
     logsSourceFilter: $("logs-source-filter"),
@@ -177,21 +193,74 @@
     }, ttl);
   }
 
+  function showReauthError(msg) {
+    if (!els.reauthError) return;
+    if (!msg) {
+      els.reauthError.hidden = true;
+      els.reauthError.textContent = "";
+      return;
+    }
+    els.reauthError.textContent = msg;
+    els.reauthError.hidden = false;
+    els.reauthCurrentPassword?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    els.reauthCurrentPassword?.focus?.();
+  }
+
+  function parseListField(value) {
+    return String(value || "")
+      .split(/[,\n]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  function arraysEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => v === b[i]);
+  }
+
+  function redirectToLogin() {
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    location.replace(`/login?next=${encodeURIComponent(next)}`);
+  }
+
+  function buildHttpError(res, data, { skipAuthRedirect = false } = {}) {
+    if (res.status === 401 && !skipAuthRedirect) {
+      redirectToLogin();
+    }
+    let msg = data.error || `HTTP ${res.status}`;
+    if (res.status === 429) {
+      const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+      const bodySec = Number.parseInt(String(data.retry_after || ""), 10);
+      const waitSec = Number.isFinite(hdr) && hdr > 0 ? hdr : Number.isFinite(bodySec) && bodySec > 0 ? bodySec : 60;
+      msg = `Rate limit reached. Please wait ${waitSec}s and try again.`;
+    } else if (res.status === 503) {
+      const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+      const suffix = Number.isFinite(hdr) && hdr > 0 ? ` Retry in ${hdr}s.` : "";
+      msg = `${data.error || "Server is busy."}${suffix}`;
+    }
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    err.reauthRequired = Boolean(data.reauth_required);
+    return err;
+  }
+
   async function apiJson(url, opts = {}) {
-    const headers = { ...(opts.headers || {}) };
-    if (opts.body !== undefined && !("Content-Type" in headers)) {
+    const { skipAuthRedirect = false, ...fetchOpts } = opts;
+    const headers = { ...(fetchOpts.headers || {}) };
+    if (fetchOpts.body !== undefined && !("Content-Type" in headers)) {
       headers["Content-Type"] = "application/json";
     }
-    const res = await fetch(url, { ...opts, headers });
+    const res = await fetch(url, { ...fetchOpts, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw buildHttpError(res, data, { skipAuthRedirect });
     }
     return data;
   }
 
   function updateActiveNavLink(hash) {
-    const target = hash && /^#(provider|tts|stt|advanced|logs)$/.test(hash) ? hash : "#provider";
+    const target = hash && /^#(provider|tts|stt|advanced|security|logs)$/.test(hash) ? hash : "#provider";
     for (const link of document.querySelectorAll(".settings-nav-link")) {
       if (link.getAttribute("href") === target) {
         link.setAttribute("aria-current", "location");
@@ -295,16 +364,12 @@
       model: els.providerModel.value.trim(),
     };
     const typedKey = els.providerApiKey.value.trim();
-    const isUnmodifiedReveal =
-      state.revealedKeyFor === pid &&
-      state.apiKeyDirtyFor !== pid &&
-      typedKey === state.revealedKeyOriginal;
 
-    if (typedKey && !isUnmodifiedReveal) {
+    if (typedKey) {
       draft.api_key = typedKey;
-    } else if (!typedKey && state.apiKeyDirtyFor === pid) {
+    } else if (state.apiKeyDirtyFor === pid) {
       delete draft.api_key;
-    } else if (state.draftProviders[pid]?.api_key && !isUnmodifiedReveal && state.apiKeyDirtyFor !== pid) {
+    } else if (state.draftProviders[pid]?.api_key) {
       draft.api_key = state.draftProviders[pid].api_key;
     }
     state.draftProviders[pid] = draft;
@@ -323,19 +388,10 @@
     }
   }
 
-  function syncKeyToggleAccessibility() {
-    const showing = els.providerApiKey.type === "text";
-    els.toggleKeyVisBtn.textContent = showing ? "Hide" : "Show";
-    els.toggleKeyVisBtn.setAttribute("aria-pressed", String(showing));
-    els.toggleKeyVisBtn.setAttribute("aria-label", showing ? "Hide API key" : "Show API key");
-  }
-
   function populateProviderEditor(pid) {
     const p = state.config?.providers?.[pid];
     if (!p) return;
     const draft = state.draftProviders[pid] || {};
-    state.revealedKeyFor = null;
-    state.revealedKeyOriginal = "";
     state.apiKeyDirtyFor = null;
 
     els.providerEditorTitle.textContent = p.label || pid;
@@ -355,22 +411,19 @@
     els.apiKeyField.hidden = isOllama;
     els.providerApiKey.type = "password";
     els.providerApiKey.value = draft.api_key || "";
-    syncKeyToggleAccessibility();
 
     if (p.has_api_key) {
       els.apiKeyStatus.textContent = `Saved (${p.api_key_masked})`;
       els.apiKeyStatus.className = "key-status-pill saved";
-      els.providerApiKey.placeholder = `Saved: ${p.api_key_masked} (leave blank to keep, or paste to replace)`;
-      els.apiKeyHint.textContent = "Your key is securely saved on disk. Leave the box blank to keep using it, or click Show to view it.";
+      els.providerApiKey.placeholder = `Saved (${p.api_key_masked}) — paste new key to replace`;
+      els.apiKeyHint.textContent = "Saved (masked) — paste a new key to replace, or click Remove. Requires current password in Security below.";
       els.clearKeyBtn.hidden = false;
-      els.toggleKeyVisBtn.hidden = false;
     } else {
       els.apiKeyStatus.textContent = draft.api_key ? "Unsaved key entered" : "Not set";
       els.apiKeyStatus.className = "key-status-pill";
-      els.providerApiKey.placeholder = "Paste API key here";
-      els.apiKeyHint.textContent = "Keys are saved locally in config.json and persist across refreshes.";
+      els.providerApiKey.placeholder = "Paste new API key to save";
+      els.apiKeyHint.textContent = "Keys are saved locally in config.json (0600) and cannot be revealed after saving.";
       els.clearKeyBtn.hidden = true;
-      els.toggleKeyVisBtn.hidden = !draft.api_key;
     }
 
     els.testConnStatus.textContent = "";
@@ -660,6 +713,59 @@
     }
   }
 
+  function populateSecurityEditor() {
+    const cfg = state.config || {};
+    if (els.trustedOrigins) {
+      els.trustedOrigins.value = Array.isArray(cfg.trusted_origins) ? cfg.trusted_origins.join("\n") : "";
+    }
+    if (els.trustedHosts) {
+      els.trustedHosts.value = Array.isArray(cfg.trusted_hosts) ? cfg.trusted_hosts.join("\n") : "";
+    }
+    if (els.allowedDirs) {
+      els.allowedDirs.value = Array.isArray(cfg.allowed_dirs) ? cfg.allowed_dirs.join("\n") : "";
+    }
+    if (els.allowPrivilegedShell) {
+      els.allowPrivilegedShell.checked = Boolean(cfg.allow_privileged_shell);
+    }
+
+    const lim = cfg.limits || {};
+    if (els.limitMaxWorkers) els.limitMaxWorkers.value = String(lim.max_workers ?? 12);
+    if (els.limitRateLimitRpm) els.limitRateLimitRpm.value = String(lim.rate_limit_rpm ?? 120);
+    if (els.limitMaxChatGlobal) els.limitMaxChatGlobal.value = String(lim.max_chat_global ?? 2);
+    if (els.limitsSummaryHint) {
+      els.limitsSummaryHint.textContent =
+        `Additional active guardrails: Queue ${lim.max_queue_size ?? 24}` +
+        ` · Auth limit ${lim.auth_rate_limit_rpm ?? 10} RPM` +
+        ` · Chat limit ${lim.chat_rate_limit_rpm ?? 20} RPM` +
+        ` · Per-client active ${lim.max_active_per_client ?? 4}` +
+        ` · Heavy media (OCR/STT/TTS) ${lim.max_heavy_media_global ?? 1} concurrent job.`;
+    }
+    showReauthError("");
+  }
+
+  async function loadAuthStatus() {
+    try {
+      const status = await apiJson("/api/auth/status", { skipAuthRedirect: true });
+      state.authStatus = status;
+      if (els.authMethodPill) {
+        if (status.auth_method === "env_token") {
+          els.authMethodPill.textContent = "API Token (Env)";
+        } else if (status.auth_method === "bearer") {
+          els.authMethodPill.textContent = "Bearer Session";
+        } else if (status.auth_method === "cookie") {
+          els.authMethodPill.textContent = "Password Session";
+        } else {
+          els.authMethodPill.textContent = "Session Auth";
+        }
+      }
+      if (els.reauthNote && status.auth_method === "env_token") {
+        els.reauthNote.textContent = "Signed in via LOCALDESK_API_TOKEN — password re-authentication is not required for this session.";
+      }
+    } catch {
+      // keep default pill
+    }
+  }
+
   async function loadAllSettings() {
     try {
       state.config = await apiJson("/api/config");
@@ -679,10 +785,14 @@
       populateProviderEditor(state.currentEditorPid);
       populateTtsEditor();
       populateSttEditor();
+      populateSecurityEditor();
+      loadAuthStatus();
       detectLocalTts(true);
       detectLocalStt(true);
     } catch (err) {
-      showBanner(`Could not load settings from LocalDesk AI backend: ${err.message}`);
+      if (err.status !== 401) {
+        showBanner(`Could not load settings from LocalDesk AI backend: ${err.message}`);
+      }
     }
   }
 
@@ -694,54 +804,27 @@
   });
 
   els.providerApiKey.addEventListener("input", () => {
-    const pid = state.currentEditorPid;
-    state.apiKeyDirtyFor = pid;
-    const hasSaved = Boolean(state.config?.providers?.[pid]?.has_api_key);
-    els.toggleKeyVisBtn.hidden = !hasSaved && !els.providerApiKey.value;
+    state.apiKeyDirtyFor = state.currentEditorPid;
   });
 
-  els.toggleKeyVisBtn.addEventListener("click", async () => {
-    const pid = state.currentEditorPid;
-    if (els.providerApiKey.type === "text") {
-      els.providerApiKey.type = "password";
-      syncKeyToggleAccessibility();
-      return;
-    }
-    if (!els.providerApiKey.value && state.config?.providers?.[pid]?.has_api_key) {
-      const seq = ++state.revealReqSeq;
-      try {
-        const res = await apiJson("/api/config/reveal", {
-          method: "POST",
-          body: JSON.stringify({ provider_id: pid }),
-        });
-        if (seq !== state.revealReqSeq || state.currentEditorPid !== pid) return;
-        const keyVal = res.api_key || "";
-        els.providerApiKey.value = keyVal;
-        state.revealedKeyFor = pid;
-        state.revealedKeyOriginal = keyVal;
-        state.apiKeyDirtyFor = null;
-      } catch (err) {
-        if (seq === state.revealReqSeq && state.currentEditorPid === pid) {
-          els.apiKeyHint.textContent = `Could not reveal key: ${err.message}`;
-        }
-        return;
-      }
-    }
-    els.providerApiKey.type = "text";
-    syncKeyToggleAccessibility();
+  els.reauthCurrentPassword?.addEventListener("input", () => {
+    if (els.reauthCurrentPassword.value) showReauthError("");
   });
 
   els.clearKeyBtn.addEventListener("click", async () => {
     const pid = state.currentEditorPid;
     captureCurrentDraft(pid);
+    showReauthError("");
+    const body = { providers: { [pid]: { clear_api_key: true } } };
+    const currentPw = els.reauthCurrentPassword?.value || "";
+    if (currentPw) body.current_password = currentPw;
     try {
       state.config = await apiJson("/api/config", {
         method: "POST",
-        body: JSON.stringify({ providers: { [pid]: { clear_api_key: true } } }),
+        body: JSON.stringify(body),
       });
+      if (els.reauthCurrentPassword) els.reauthCurrentPassword.value = "";
       if (state.draftProviders[pid]) delete state.draftProviders[pid].api_key;
-      state.revealedKeyFor = null;
-      state.revealedKeyOriginal = "";
       state.apiKeyDirtyFor = null;
       renderProviderOptions();
       els.activeProvider.value = pid;
@@ -750,6 +833,11 @@
       showToast("Saved API key removed.");
     } catch (err) {
       els.apiKeyHint.textContent = `Could not remove key: ${err.message}`;
+      if (err.reauthRequired) {
+        showReauthError(err.message || "Enter your current password to remove saved API keys.");
+      } else {
+        showToast(`Could not remove key: ${err.message}`, "err");
+      }
     }
   });
 
@@ -766,11 +854,7 @@
         model: els.providerModel.value.trim(),
       };
       const typedKey = els.providerApiKey.value.trim();
-      const isUnmodifiedReveal =
-        state.revealedKeyFor === pid &&
-        state.apiKeyDirtyFor !== pid &&
-        typedKey === state.revealedKeyOriginal;
-      if (typedKey && !isUnmodifiedReveal) payload.api_key = typedKey;
+      if (typedKey) payload.api_key = typedKey;
       const res = await apiJson("/api/config/test", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -833,7 +917,7 @@
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
+        throw buildHttpError(res, errData);
       }
       const blob = await res.blob();
       if (reqSeq !== state.ttsReqSeq) return;
@@ -911,6 +995,7 @@
     e.preventDefault();
     if (!state.config) return;
     captureCurrentDraft(state.currentEditorPid);
+    showReauthError("");
 
     const ttsPayload = {
       engine: els.ttsEngine.value,
@@ -952,6 +1037,44 @@
       payload.providers[pid] = { ...draft };
     }
 
+    const nextTrustedOrigins = parseListField(els.trustedOrigins?.value);
+    const nextTrustedHosts = parseListField(els.trustedHosts?.value);
+    const nextAllowedDirs = parseListField(els.allowedDirs?.value);
+    const nextPrivShell = Boolean(els.allowPrivilegedShell?.checked);
+
+    if (!arraysEqual(nextTrustedOrigins, state.config.trusted_origins || [])) {
+      payload.trusted_origins = nextTrustedOrigins;
+    }
+    if (!arraysEqual(nextTrustedHosts, state.config.trusted_hosts || [])) {
+      payload.trusted_hosts = nextTrustedHosts;
+    }
+    if (!arraysEqual(nextAllowedDirs, state.config.allowed_dirs || [])) {
+      payload.allowed_dirs = nextAllowedDirs;
+    }
+    if (nextPrivShell !== Boolean(state.config.allow_privileged_shell)) {
+      payload.allow_privileged_shell = nextPrivShell;
+    }
+
+    const curLimits = state.config.limits || {};
+    const nextWorkers = Number.parseInt(els.limitMaxWorkers?.value || "", 10) || (curLimits.max_workers ?? 12);
+    const nextRpm = Number.parseInt(els.limitRateLimitRpm?.value || "", 10) || (curLimits.rate_limit_rpm ?? 120);
+    const nextChatGlobal = Number.parseInt(els.limitMaxChatGlobal?.value || "", 10) || (curLimits.max_chat_global ?? 2);
+    if (
+      nextWorkers !== (curLimits.max_workers ?? 12) ||
+      nextRpm !== (curLimits.rate_limit_rpm ?? 120) ||
+      nextChatGlobal !== (curLimits.max_chat_global ?? 2)
+    ) {
+      payload.limits = {
+        ...curLimits,
+        max_workers: nextWorkers,
+        rate_limit_rpm: nextRpm,
+        max_chat_global: nextChatGlobal,
+      };
+    }
+
+    const currentPw = els.reauthCurrentPassword?.value || "";
+    if (currentPw) payload.current_password = currentPw;
+
     els.saveBtn.disabled = true;
     els.topSaveBtn.disabled = true;
     els.saveStatus.textContent = "Saving...";
@@ -961,26 +1084,90 @@
         method: "POST",
         body: JSON.stringify(payload),
       });
+      if (els.reauthCurrentPassword) els.reauthCurrentPassword.value = "";
       state.draftProviders = {};
-      state.revealedKeyFor = null;
-      state.revealedKeyOriginal = "";
       state.apiKeyDirtyFor = null;
       renderProviderOptions();
       els.activeProvider.value = state.currentEditorPid;
       populateProviderEditor(state.currentEditorPid);
       populateTtsEditor();
       populateSttEditor();
+      populateSecurityEditor();
       els.saveStatus.textContent = "Saved!";
       els.saveStatus.className = "test-status ok";
-      showToast("Settings, API keys, TTS & STT saved.");
+      showToast("Settings saved.");
       loadLogs();
     } catch (err) {
       els.saveStatus.textContent = `Save failed: ${err.message}`;
       els.saveStatus.className = "test-status err";
-      showToast(`Save failed: ${err.message}`, "err");
+      if (err.reauthRequired) {
+        showReauthError(err.message || "Enter your current password to update API keys or security settings.");
+      } else {
+        showToast(`Save failed: ${err.message}`, "err");
+      }
     } finally {
       els.saveBtn.disabled = false;
       els.topSaveBtn.disabled = false;
+    }
+  });
+
+  els.passwordForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const curPw = els.pwCurrent?.value || "";
+    const newPw = els.pwNew?.value || "";
+    const confirmPw = els.pwConfirm?.value || "";
+    els.passwordStatus.className = "test-status";
+
+    if (!curPw) {
+      els.passwordStatus.textContent = "Enter your current password.";
+      els.passwordStatus.className = "test-status err";
+      els.pwCurrent?.focus();
+      return;
+    }
+    if (newPw.length < 8) {
+      els.passwordStatus.textContent = "New password must be at least 8 characters.";
+      els.passwordStatus.className = "test-status err";
+      els.pwNew?.focus();
+      return;
+    }
+    if (newPw !== confirmPw) {
+      els.passwordStatus.textContent = "New passwords do not match.";
+      els.passwordStatus.className = "test-status err";
+      els.pwConfirm?.focus();
+      return;
+    }
+
+    els.changePasswordBtn.disabled = true;
+    els.passwordStatus.textContent = "Updating password...";
+    try {
+      await apiJson("/api/auth/password", {
+        method: "POST",
+        skipAuthRedirect: true,
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      els.pwCurrent.value = "";
+      els.pwNew.value = "";
+      els.pwConfirm.value = "";
+      els.passwordStatus.textContent = "Password changed. Other sessions signed out.";
+      els.passwordStatus.className = "test-status ok";
+      showToast("Password updated.");
+    } catch (err) {
+      els.passwordStatus.textContent = err.message;
+      els.passwordStatus.className = "test-status err";
+      showToast(`Password change failed: ${err.message}`, "err");
+    } finally {
+      els.changePasswordBtn.disabled = false;
+    }
+  });
+
+  els.signOutBtn?.addEventListener("click", async () => {
+    els.signOutBtn.disabled = true;
+    try {
+      await apiJson("/api/auth/logout", { method: "POST", skipAuthRedirect: true });
+    } catch {
+      // redirect regardless so user can re-authenticate cleanly
+    } finally {
+      location.replace("/login");
     }
   });
 

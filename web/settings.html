@@ -22,10 +22,11 @@
       </div>
 
       <nav class="settings-nav" aria-label="Settings sections">
-        <a href="#provider" class="settings-nav-link" aria-current="location">Providers &amp; Keys</a>
-        <a href="#tts" class="settings-nav-link">Voice Output (TTS)</a>
-        <a href="#stt" class="settings-nav-link">Voice Input (STT)</a>
+        <a href="#provider" class="settings-nav-link" aria-current="location">Providers</a>
+        <a href="#tts" class="settings-nav-link">TTS</a>
+        <a href="#stt" class="settings-nav-link">STT</a>
         <a href="#advanced" class="settings-nav-link">Advanced</a>
+        <a href="#security" class="settings-nav-link">Security</a>
         <a href="#logs" class="settings-nav-link">Logs</a>
       </nav>
 
@@ -59,7 +60,7 @@
             <label for="execution-mode">Work / Tool Execution Mode</label>
             <select id="execution-mode" name="execution_mode">
               <option value="ask">Ask Before Running (Safe)</option>
-              <option value="auto">Auto-Run All Tools</option>
+              <option value="auto">Auto-Run Non-Shell Tools (Shell Always Asks)</option>
             </select>
           </div>
 
@@ -97,19 +98,16 @@
                   type="password"
                   id="provider-api-key"
                   name="provider_api_key"
-                  placeholder="Paste API key and click Save Settings"
+                  placeholder="Paste new API key to save or replace"
                   autocomplete="new-password"
                   spellcheck="false"
                   aria-describedby="api-key-hint"
                 >
-                <button type="button" id="toggle-key-visibility-btn" class="btn btn-ghost btn-sm" aria-pressed="false" aria-label="Show saved API key">
-                  Show
-                </button>
                 <button type="button" id="clear-key-btn" class="btn btn-danger-ghost btn-sm" hidden>
                   Remove
                 </button>
               </div>
-              <small class="hint" id="api-key-hint">Keys are stored locally on your PC and stay saved after refresh.</small>
+              <small class="hint" id="api-key-hint">Saved keys cannot be revealed for security. Paste a new key to replace, or click Remove. Replacing/removing requires your current password in Security below.</small>
             </div>
           </div>
 
@@ -331,6 +329,95 @@
         </div>
       </section>
 
+      <!-- Section 5: Security & Authentication -->
+      <section id="security" class="settings-section" aria-labelledby="sec-security-title">
+        <div class="settings-section-head">
+          <div>
+            <h2 id="sec-security-title">Security &amp; Authentication</h2>
+            <p class="hint">Control trusted hosts/origins, allowed file directories, shell privileges, re-authentication, and 12 GB RAM / Intel i3 concurrency limits.</p>
+          </div>
+          <span class="pill" id="auth-method-pill">Session Auth</span>
+        </div>
+
+        <div class="provider-card reauth-card" id="reauth-card">
+          <div class="field field-full">
+            <label for="reauth-current-password">Current Password <span class="hint-inline">(required to replace/remove API keys or modify security settings)</span></label>
+            <input
+              type="password"
+              id="reauth-current-password"
+              name="current_password"
+              placeholder="Enter current admin password when changing keys or security settings"
+              autocomplete="current-password"
+              spellcheck="false"
+              aria-describedby="reauth-note reauth-error"
+            >
+            <p class="hint" id="reauth-note">Leave blank when only changing non-sensitive options (model, temperature, voice, STT, or system prompt). Cleared automatically after save.</p>
+            <div id="reauth-error" class="inline-alert" role="alert" hidden></div>
+          </div>
+        </div>
+
+        <div class="provider-card">
+          <div class="provider-card-head">
+            <strong>Access Policy &amp; Shell Sandbox</strong>
+            <span class="pill">Fail-Closed</span>
+          </div>
+
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="trusted-origins">Trusted Origins <span class="hint-inline">(comma or newline separated, e.g. <code>https://desk.example.com</code>)</span></label>
+              <textarea id="trusted-origins" name="trusted_origins" rows="2" placeholder="Leave blank to allow same-host origins only" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+
+            <div class="field field-full">
+              <label for="trusted-hosts">Trusted Hosts <span class="hint-inline">(comma or newline separated, e.g. <code>desk.example.com:8765</code>)</span></label>
+              <textarea id="trusted-hosts" name="trusted_hosts" rows="2" placeholder="Leave blank to allow loopback / bound host only" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+
+            <div class="field field-full">
+              <label for="allowed-dirs">Allowed Directories <span class="hint-inline">(comma or newline separated — defaults to Workspace Directory only)</span></label>
+              <textarea id="allowed-dirs" name="allowed_dirs" rows="2" placeholder="Leave blank to restrict file tools to your workspace directory" spellcheck="false" autocomplete="off"></textarea>
+              <small class="hint">Symlinks escaping these directories and sensitive files (<code>config.json</code>, <code>auth.json</code>, <code>history.db</code>, <code>.ssh</code>, <code>.env</code>) are always blocked.</small>
+            </div>
+
+            <div class="field field-full">
+              <div class="checkbox-row checkbox-warn">
+                <input type="checkbox" id="allow-privileged-shell" name="allow_privileged_shell">
+                <label for="allow-privileged-shell">Allow Privileged Shell Commands (<code>sudo</code>, system installs, destructive wipes, registry edits)</label>
+              </div>
+              <small class="hint warn-hint">Warning: Unchecked by default for safety. Every shell command still requires explicit per-command approval even if enabled.</small>
+            </div>
+          </div>
+        </div>
+
+        <div class="provider-card">
+          <div class="provider-card-head">
+            <strong>Concurrency &amp; Rate Limits</strong>
+            <span class="pill">Tuned for 12 GB RAM / Intel i3</span>
+          </div>
+
+          <div class="form-grid form-grid-3">
+            <div class="field">
+              <label for="limit-max-workers">Max Workers</label>
+              <input type="number" id="limit-max-workers" name="limit_max_workers" min="1" max="64" step="1" value="12">
+            </div>
+
+            <div class="field">
+              <label for="limit-rate-limit-rpm">Rate Limit (RPM)</label>
+              <input type="number" id="limit-rate-limit-rpm" name="limit_rate_limit_rpm" min="10" max="1200" step="10" value="120">
+            </div>
+
+            <div class="field">
+              <label for="limit-max-chat-global">Max Active Chats</label>
+              <input type="number" id="limit-max-chat-global" name="limit_max_chat_global" min="1" max="8" step="1" value="2">
+            </div>
+          </div>
+
+          <p class="hint" id="limits-summary-hint">
+            Additional active guardrails: Queue 24 · Auth limit 10 RPM · Chat limit 20 RPM · Per-client active 4 · Heavy media (OCR/STT/TTS) 1 concurrent job.
+          </p>
+        </div>
+      </section>
+
       <div class="settings-savebar">
         <span id="save-status" class="test-status" role="status"></span>
         <div class="spacer"></div>
@@ -339,7 +426,42 @@
       </div>
     </form>
 
-    <!-- Section 5: System & Activity Logs (outside settings form so Enter in search won't submit settings) -->
+    <!-- Password & Session Management (outside settings form to avoid nested forms) -->
+    <section id="account" class="settings-section account-section" aria-labelledby="sec-account-title">
+      <div class="settings-section-head">
+        <div>
+          <h2 id="sec-account-title">Password &amp; Session</h2>
+          <p class="hint">Change your admin password (revokes all other active sessions) or sign out of this browser.</p>
+        </div>
+        <button type="button" id="sign-out-btn" class="btn btn-danger-ghost btn-sm">Sign Out</button>
+      </div>
+
+      <form id="password-form" class="provider-card">
+        <div class="form-grid form-grid-3">
+          <div class="field">
+            <label for="pw-current">Current Password</label>
+            <input type="password" id="pw-current" name="current_password" autocomplete="current-password" required spellcheck="false">
+          </div>
+
+          <div class="field">
+            <label for="pw-new">New Password (min 8 chars)</label>
+            <input type="password" id="pw-new" name="new_password" autocomplete="new-password" minlength="8" required spellcheck="false">
+          </div>
+
+          <div class="field">
+            <label for="pw-confirm">Confirm New Password</label>
+            <input type="password" id="pw-confirm" name="confirm_password" autocomplete="new-password" minlength="8" required spellcheck="false">
+          </div>
+        </div>
+
+        <div class="test-row">
+          <button type="submit" id="change-password-btn" class="btn btn-primary btn-sm">Change Password</button>
+          <span id="password-status" class="test-status" role="status"></span>
+        </div>
+      </form>
+    </section>
+
+    <!-- Section 6: System & Activity Logs (outside settings form so Enter in search won't submit settings) -->
     <section id="logs" class="settings-section logs-section" aria-labelledby="sec-logs-title">
       <div class="settings-section-head">
         <div>

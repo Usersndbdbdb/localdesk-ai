@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Sign in to LocalDesk AI.">
+  <title>Sign In — LocalDesk AI</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231d4ed8'/%3E%3Ccircle cx='16' cy='16' r='6' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="auth-body">
+  <main class="auth-main">
+    <section class="auth-card" aria-labelledby="auth-heading">
+      <div class="auth-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>LocalDesk AI</span>
+      </div>
+
+      <h1 id="auth-heading" class="auth-heading">Checking session…</h1>
+      <p id="auth-subtitle" class="hint auth-subtitle">Verifying local authentication status.</p>
+
+      <div id="auth-alert" class="auth-alert" role="alert" hidden></div>
+
+      <div id="auth-loading" class="auth-loading" role="status" aria-live="polite">Loading…</div>
+
+      <form id="setup-form" class="auth-form" hidden>
+        <div class="field">
+          <label for="setup-password">New Admin Password (min 8 characters)</label>
+          <div class="password-input-row">
+            <input
+              type="password"
+              id="setup-password"
+              name="password"
+              autocomplete="new-password"
+              minlength="8"
+              required
+              enterkeyhint="next"
+              spellcheck="false"
+            >
+            <button type="button" class="btn btn-ghost btn-sm pw-toggle-btn" data-target="setup-password" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="setup-password-confirm">Confirm Password</label>
+          <div class="password-input-row">
+            <input
+              type="password"
+              id="setup-password-confirm"
+              name="password_confirm"
+              autocomplete="new-password"
+              minlength="8"
+              required
+              enterkeyhint="done"
+              spellcheck="false"
+            >
+            <button type="button" class="btn btn-ghost btn-sm pw-toggle-btn" data-target="setup-password-confirm" aria-pressed="false" aria-label="Show confirm password">Show</button>
+          </div>
+        </div>
+
+        <button type="submit" id="setup-submit-btn" class="btn btn-primary auth-submit-btn">Set Admin Password</button>
+        <p class="hint">Stored locally as a salted PBKDF2-HMAC-SHA256 hash. Never saved in plaintext.</p>
+      </form>
+
+      <form id="login-form" class="auth-form" hidden>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="password-input-row">
+            <input
+              type="password"
+              id="login-password"
+              name="password"
+              autocomplete="current-password"
+              required
+              enterkeyhint="done"
+              spellcheck="false"
+            >
+            <button type="button" class="btn btn-ghost btn-sm pw-toggle-btn" data-target="login-password" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
+        </div>
+
+        <button type="submit" id="login-submit-btn" class="btn btn-primary auth-submit-btn">Sign In</button>
+        <p class="hint">Or authenticate API clients with <code>Authorization: Bearer &lt;LOCALDESK_API_TOKEN&gt;</code>.</p>
+      </form>
+
+      <div id="auth-retry-wrap" class="auth-retry-wrap" hidden>
+        <button type="button" id="auth-retry-btn" class="btn btn-ghost btn-sm">Retry</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const heading = document.getElementById("auth-heading");
+      const subtitle = document.getElementById("auth-subtitle");
+      const alertBox = document.getElementById("auth-alert");
+      const loadingBox = document.getElementById("auth-loading");
+      const setupForm = document.getElementById("setup-form");
+      const setupPassword = document.getElementById("setup-password");
+      const setupConfirm = document.getElementById("setup-password-confirm");
+      const setupSubmit = document.getElementById("setup-submit-btn");
+      const loginForm = document.getElementById("login-form");
+      const loginPassword = document.getElementById("login-password");
+      const loginSubmit = document.getElementById("login-submit-btn");
+      const retryWrap = document.getElementById("auth-retry-wrap");
+      const retryBtn = document.getElementById("auth-retry-btn");
+
+      function getSafeNext() {
+        const raw = new URLSearchParams(location.search).get("next") || "/";
+        if (
+          raw.startsWith("/") &&
+          !raw.startsWith("//") &&
+          !raw.startsWith("/\\") &&
+          !/[\r\n\t]/.test(raw) &&
+          raw !== "/login" &&
+          !raw.startsWith("/login?")
+        ) {
+          return raw;
+        }
+        return "/";
+      }
+
+      function showAlert(msg) {
+        if (!msg) {
+          alertBox.hidden = true;
+          alertBox.textContent = "";
+          return;
+        }
+        alertBox.textContent = msg;
+        alertBox.hidden = false;
+      }
+
+      function formatErrorMessage(res, data, fallback) {
+        if (res.status === 429) {
+          const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+          const bodySec = Number.parseInt(String(data.retry_after || ""), 10);
+          const waitSec = Number.isFinite(hdr) && hdr > 0 ? hdr : Number.isFinite(bodySec) && bodySec > 0 ? bodySec : 60;
+          return `Too many attempts. Please wait ${waitSec}s and try again.`;
+        }
+        if (res.status === 503) {
+          const hdr = Number.parseInt(res.headers.get("Retry-After") || "", 10);
+          const suffix = Number.isFinite(hdr) && hdr > 0 ? ` Retry in ${hdr}s.` : "";
+          return `${data.error || "Server is busy."}${suffix}`;
+        }
+        if (res.status === 403) {
+          return data.error || "Request blocked (origin or host validation failed).";
+        }
+        if (res.status === 401) {
+          return data.error || "Invalid password.";
+        }
+        return data.error || fallback || `HTTP ${res.status}`;
+      }
+
+      for (const btn of document.querySelectorAll(".pw-toggle-btn")) {
+        btn.addEventListener("click", () => {
+          const target = document.getElementById(btn.dataset.target);
+          if (!target) return;
+          const reveal = target.type === "password";
+          target.type = reveal ? "text" : "password";
+          btn.textContent = reveal ? "Hide" : "Show";
+          btn.setAttribute("aria-pressed", String(reveal));
+          btn.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+        });
+      }
+
+      async function checkStatus() {
+        showAlert("");
+        retryWrap.hidden = true;
+        loadingBox.hidden = false;
+        setupForm.hidden = true;
+        loginForm.hidden = true;
+
+        try {
+          const res = await fetch("/api/auth/status", { cache: "no-store" });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(formatErrorMessage(res, data, "Could not check auth status."));
+          }
+          loadingBox.hidden = true;
+          if (data.setup_required) {
+            heading.textContent = "Set Admin Password";
+            subtitle.textContent = "Create a local password (at least 8 characters) to protect LocalDesk AI, your API keys, and shell approvals.";
+            setupForm.hidden = false;
+            setupPassword.focus();
+          } else if (data.authenticated) {
+            location.replace(getSafeNext());
+          } else {
+            heading.textContent = "Sign In to LocalDesk AI";
+            subtitle.textContent = "Enter your admin password to continue.";
+            loginForm.hidden = false;
+            loginPassword.focus();
+          }
+        } catch (err) {
+          loadingBox.hidden = true;
+          heading.textContent = "Connection Error";
+          subtitle.textContent = "Unable to reach the LocalDesk AI server.";
+          showAlert(err.message || "Could not check authentication status.");
+          retryWrap.hidden = false;
+        }
+      }
+
+      setupForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        showAlert("");
+        const pw = setupPassword.value;
+        const confirmPw = setupConfirm.value;
+        if (pw.length < 8) {
+          showAlert("Password must be at least 8 characters.");
+          setupPassword.focus();
+          return;
+        }
+        if (pw !== confirmPw) {
+          showAlert("Passwords do not match.");
+          setupConfirm.focus();
+          return;
+        }
+
+        setupSubmit.disabled = true;
+        setupSubmit.textContent = "Saving…";
+        try {
+          const res = await fetch("/api/auth/setup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pw }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showAlert(formatErrorMessage(res, data, "Could not set password."));
+            if (res.status === 409) {
+              checkStatus();
+            }
+            return;
+          }
+          location.replace(getSafeNext());
+        } catch (err) {
+          showAlert(`Request failed: ${err.message}`);
+        } finally {
+          setupSubmit.disabled = false;
+          setupSubmit.textContent = "Set Admin Password";
+        }
+      });
+
+      loginForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        showAlert("");
+        const pw = loginPassword.value;
+        if (!pw) {
+          showAlert("Please enter your password.");
+          loginPassword.focus();
+          return;
+        }
+
+        loginSubmit.disabled = true;
+        loginSubmit.textContent = "Signing in…";
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pw }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showAlert(formatErrorMessage(res, data, "Sign-in failed."));
+            if (res.status === 401) {
+              loginPassword.select();
+              loginPassword.focus();
+            }
+            return;
+          }
+          location.replace(getSafeNext());
+        } catch (err) {
+          showAlert(`Request failed: ${err.message}`);
+        } finally {
+          loginSubmit.disabled = false;
+          loginSubmit.textContent = "Sign In";
+        }
+      });
+
+      retryBtn.addEventListener("click", checkStatus);
+      checkStatus();
+    })();
+  </script>
+</body>
+</html>

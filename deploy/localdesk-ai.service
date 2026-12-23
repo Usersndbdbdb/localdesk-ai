@@ -1,0 +1,70 @@
+# Hardened systemd service unit for LocalDesk AI (Linux)
+#
+# Setup (run as root / sudo):
+#   1. Create restricted service account (no login shell, no sudo):
+#        sudo useradd --system --home-dir /var/lib/localdesk-ai --create-home \
+#          --shell /usr/sbin/nologin localdesk
+#   2. Copy app files to /opt/localdesk-ai (read-only to localdesk):
+#        sudo mkdir -p /opt/localdesk-ai
+#        sudo cp -r localdesk.py backend web /opt/localdesk-ai/
+#        sudo chown -R root:root /opt/localdesk-ai
+#        sudo chmod -R a+rX /opt/localdesk-ai
+#   3. Restrict writable data directory:
+#        sudo chmod 0700 /var/lib/localdesk-ai
+#        sudo chown localdesk:localdesk /var/lib/localdesk-ai
+#   4. Configure authentication (choose one or both):
+#        # Option A: Set admin password in auth.json
+#        sudo -u localdesk env LOCALDESK_DATA_DIR=/var/lib/localdesk-ai \
+#          python3 /opt/localdesk-ai/localdesk.py --setup-password
+#        # Option B: Set API token in /etc/localdesk-ai.env (chmod 0600)
+#        echo 'LOCALDESK_API_TOKEN=replace-with-strong-random-token' | \
+#          sudo tee /etc/localdesk-ai.env >/dev/null
+#        sudo chmod 0600 /etc/localdesk-ai.env
+#   5. Install and enable unit:
+#        sudo cp deploy/localdesk-ai.service /etc/systemd/system/
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now localdesk-ai
+#
+# Note: For remote access, keep --host 127.0.0.1 behind a TLS reverse proxy
+# (Caddy/nginx) with trusted_hosts/trusted_origins configured, or pass
+# --allow-remote only with auth enabled and TLS termination in place.
+
+[Unit]
+Description=LocalDesk AI Assistant (Hardened Restricted Service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=localdesk
+Group=localdesk
+WorkingDirectory=/var/lib/localdesk-ai
+Environment=LOCALDESK_DATA_DIR=/var/lib/localdesk-ai
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/localdesk-ai.env
+ExecStart=/usr/bin/python3 /opt/localdesk-ai/localdesk.py --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Resource caps tuned for 12 GB RAM / Intel i3 laptops & servers
+MemoryMax=512M
+CPUQuota=100%
+
+# Filesystem & privilege hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/localdesk-ai
+
+[Install]
+WantedBy=multi-user.target
